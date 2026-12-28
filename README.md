@@ -1,10 +1,12 @@
 # lawful
 
-Goのinterfaceに代数法則（結合律、単位元、逆元など）を付け、実装した型がその法則を満たすことを[Lean 4](https://lean-lang.org)の証明で確かめるツールです。
+[日本語](README.ja.md)
 
-## 使い方
+lawful attaches algebraic laws, such as associativity, units and inverses, to Go interfaces, and checks with [Lean 4](https://lean-lang.org) proofs that the types implementing them satisfy those laws.
 
-法則は普通のGo関数として書き、`//lawful:law`を付けます。実装する型の宣言には`//lawful:proof`を付けます。
+## Usage
+
+Write each law as an ordinary Go function and mark it `//lawful:law`. Mark the declaration of an implementing type `//lawful:proof`.
 
 ```go
 type Group[G any] interface {
@@ -26,7 +28,7 @@ var _ Group[int64] = IntAdd{}
 func (IntAdd) Mul(a, b int64) int64 { return a + b }
 ```
 
-`lean`（v4.33.0で確認）をPATHに置いて実行します。
+Run it with `lean` (tested with v4.33.0) on your PATH.
 
 ```console
 $ go install github.com/cry999/go-lawful/cmd/lawful@latest
@@ -34,21 +36,24 @@ $ lawful check ./...
 ok    IntAdd assoc (automatic)
 ```
 
-`Mul`を引き算に変えると、反例を示して終了コード1で失敗します。
+If you change `Mul` to subtraction, the check shows a counterexample and exits with status 1.
 
 ```console
 $ lawful check ./...
-group.go:31:5: IntAdd: law assoc of Group[int64] (group.go:13:1): does not hold: counterexample a = 0, b = 0, c = 1
+FAIL  IntAdd assoc
+
+1 of 1 laws are not proved:
+group.go:31:5: IntAdd assoc (law at group.go:13:1): does not hold: counterexample a = 0, b = 0, c = 1
 ```
 
-全体の例は[examples/group](examples/group)にあります。
+See [examples/group](examples/group) for the full example.
 
-## 手書きの証明
+## Handwritten proofs
 
-まずLeanが自動で証明を試みます。解けない法則は手で証明します。
+Lean first tries to prove each law automatically. Laws that it cannot prove need a handwritten proof.
 
-1. `lawful gen ./...`を実行すると、Goモジュール直下の`lean/`に定義とLakeプロジェクトができます。
-2. `//lawful:proof Proofs.IntAdd`の証明は`lean/Proofs/IntAdd.lean`に書きます。`lawful gen`はこのファイルに触りません。
+1. Run `lawful gen ./...` to write the definitions and a Lake project to `lean/` in the root of the Go module.
+2. Write the proof for `//lawful:proof Proofs.IntAdd` in `lean/Proofs/IntAdd.lean`. `lawful gen` never touches this file.
 
 ```lean
 import LawfulGen.Proofs.IntAdd
@@ -60,27 +65,27 @@ theorem assoc : Law.assoc := by
   grind
 ```
 
-法則と同じ名前の定理があれば、自動証明の代わりにそれを検査します。
+If there is a theorem with the same name as the law, it is checked instead of trying an automatic proof.
 
-## 規則
+## Rules
 
-- 法則は、interfaceと同じパッケージに置きます。埋め込んだinterfaceの法則も検査します。
-- `//lawful:proof`の後の名前を省略すると、証明の名前は`Proofs.型名`です。
-- `//lawful:proof`を付けていない実装は検査しません。
+- A law must be in the same package as its interface. Laws of embedded interfaces are checked too.
+- If you leave out the name after `//lawful:proof`, the proof is called `Proofs.TypeName`.
+- Implementations without `//lawful:proof` are not checked.
 
-## 対応範囲
+## Supported Go
 
-| | 対応 |
+| | Supported |
 |---|---|
-| 型 | `int64`、`bool` |
-| 式 | 定数、引数、`+ - *`、比較、`&& \|\| !` |
-| 文 | `if`、`return` |
+| Types | `int64`, `bool` |
+| Expressions | constants, parameters, `+ - *`, comparisons, `&& \|\| !` |
+| Statements | `if`, `return` |
 
-それ以外（ループ、代入、割り算、関数呼び出し、ポインタ、`int`、`float64`など）はエラーになります。`int64`はLeanの`Int64`に対応し、オーバーフローはGoと同じく折り返します。
+Anything else is an error, including loops, assignments, division, function calls, pointers, `int` and `float64`. `int64` maps to Lean's `Int64`, so overflow wraps around as it does in Go.
 
-## 何を信頼しているか
+## What you have to trust
 
-- Goからの変換（`load.go`、`translate.go`、`lean.go`）、Leanのカーネル、Goコンパイラを信頼します。
-- 検査のたびに定義を作り直すので、`lean/LawfulGen`が古くても結果は変わりません。
-- `sorry`と、`propext`、`Classical.choice`、`Quot.sound`以外の公理に頼る証明は拒否します。`bv_decide`や`native_decide`の証明も対象です。
-- 証明ファイルのコンパイル中は任意のコードが動きます。信頼できない証明ファイルは検査しないでください。
+- The translation from Go (`load.go`, `translate.go` and `lean.go`), the Lean kernel and the Go compiler.
+- Every check generates the definitions afresh, so a stale `lean/LawfulGen` does not change the result.
+- Proofs that use `sorry`, or any axiom other than `propext`, `Classical.choice` and `Quot.sound`, are refused. This includes proofs by `bv_decide` and `native_decide`.
+- Compiling a proof file can run arbitrary code. Do not check proof files that you do not trust.
