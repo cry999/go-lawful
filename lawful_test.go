@@ -41,7 +41,7 @@ const addMethod = "func (T) Mul(a, b int64) int64 { return a + b }\n"
 func project(t *testing.T, files map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
-	files["go.mod"] = "module p\n\ngo 1.26\n"
+	files["go.mod"] = "module p\n\ngo 1.27\n"
 	for name, content := range files {
 		path := filepath.Join(dir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -153,6 +153,125 @@ cheat Proofs.T.leftOne Proofs.T.Law.leftOne
 	}
 	if r, err := Check(context.Background(), targets); err == nil || !strings.Contains(err.Error(), "kernel rejected") {
 		t.Errorf("got %+v, %v; want a rejection by the kernel", r, err)
+	}
+}
+
+const useSource = `package p
+
+type Group[G any] interface{ Mul(a, b G) G }
+
+//lawful:law
+func assoc[G comparable](g Group[G], a, b, c G) bool { return g.Mul(g.Mul(a, b), c) == g.Mul(a, g.Mul(b, c)) }
+
+type Abelian[G any] interface{ Group[G] }
+
+//lawful:law
+func comm[G comparable](g Abelian[G], a, b G) bool { return g.Mul(a, b) == g.Mul(b, a) }
+
+type Add struct{}
+
+//lawful:proof
+var _ Abelian[int64] = Add{}
+
+func (Add) Mul(a, b int64) int64 { return a + b }
+
+type Plain struct{}
+
+//lawful:proof
+var _ Group[int64] = Plain{}
+
+func (Plain) Mul(a, b int64) int64 { return a + b }
+
+type Sub struct{}
+
+func (Sub) Mul(a, b int64) int64 { return a - b }
+
+func Sum[Op Group[G], G any](xs ...G) (r G) {
+	var op Op
+	for _, x := range xs {
+		r = op.Mul(r, x)
+	}
+	return r
+}
+
+func SumAny[Op Abelian[G], G any](xs ...G) (r G) { return r }
+
+type Folder[Op Group[G], G any] struct{ total G }
+
+func (f *Folder[Op, G]) Add(x G) { f.total = Sum[Op](f.total, x) }
+
+`
+
+// TestUses checks the places that rely on laws. The empty want means that
+// there is no error.
+func TestUses(t *testing.T) {
+	const noGroup = "Sub satisfies the laws of Group[int64]"
+	for _, tt := range []struct{ name, source, want string }{
+		{"proved", "var _ = Sum[Add](int64(1))", ""},
+		{"no proof", "var _ = Sum[Sub](int64(1))", "p.go:45:9: Sum needs a proof that " + noGroup},
+		{"function value", "var _ func(...int64) int64 = Sum[Sub]", noGroup},
+		{"inferred", "func f[Op Group[int64]](Op) {}\nfunc g() { f(Sub{}) }", noGroup},
+		{"alias", "type S = Sub\nvar _ = Sum[S](int64(1))", noGroup},
+		{"pointer", "var _ = Sum[*Add](int64(1))", "*Add satisfies"},
+		{"promoted", "type E struct{ Add }\nvar _ = Sum[E](int64(1))", "E satisfies"},
+		{"interface", "type I interface{ Mul(a, b int64) int64 }\nvar _ = Sum[I](int64(1))", "I satisfies"},
+		{"generic type", "var _ Folder[Sub, int64]", noGroup},
+		{"generic type proved", "var _ Folder[Plain, int64]", ""},
+		{"generic alias", "type A[Op Group[int64]] = []Op\nvar _ A[Sub]", noGroup},
+		{"constraint alias", "type C[G any] = Group[G]\nfunc f[Op C[int64]]() {}\nfunc g() { f[Sub]() }", noGroup},
+		{"constraint literal", "func f[Op interface{ interface{ Group[int64] }; comparable }]() {}\nfunc g() { f[Sub]() }", noGroup},
+		{"generic method", "type M[G any] struct{}\nfunc (M[G]) F[Op Group[G]]() {}\nfunc g() { M[int64]{}.F[Sub]() }", noGroup},
+		{"generic method proved", "type M[G any] struct{}\nfunc (M[G]) F[Op Group[G]]() {}\nfunc g() { M[int64]{}.F[Add]() }", ""},
+		{"stronger is enough", "var _ = SumAny[Add](int64(1))", ""},
+		{"weaker is not", "var _ = SumAny[Plain](int64(1))", "Plain satisfies the laws of Abelian[int64]"},
+		{"pass on", "func f[Op Abelian[G], G any](x G) G { return Sum[Op](x) }", ""},
+		{"pass on weaker", "func f[Op Group[G], G any](x G) G { return SumAny[Op](x) }", "SumAny needs the laws of Abelian[G], which the constraint of Op does not include"},
+		{"separate proofs", "type Both interface{ Group[int64]; Neg }\ntype Neg interface{ Mul(a, b int64) int64 }\n//lawful:law\nfunc neg(n Neg, a int64) bool { return n.Mul(a, 0) == a }\n//lawful:proof Proofs.PlainNeg\nvar _ Neg = Plain{}\nfunc f[Op Both]() {}\nfunc g() { f[Plain]() }", ""},
+		{"variable", "var v Group[int64]", "p.go:45:7: Group has laws, so it can only be used as a type constraint"},
+		{"parameter", "func f(g Group[int64]) {}", "Group has laws"},
+		{"field", "type S struct{ Group[int64] }", "Group has laws"},
+		{"slice", "var v []Group[int64]", "Group has laws"},
+		{"assertion", "func f(x any) { _ = x.(Group[int64]) }", "Group has laws"},
+		{"type argument", "func f[T any]() {}\nfunc g() { f[Group[int64]]() }", "Group has laws"},
+		{"embedding interface", "var v Abelian[int64]", "Abelian has laws"},
+		{"literal", "var v interface{ Group[int64] }", "Group has laws"},
+		{"value alias", "type A = Group[int64]\nvar v A", "A has laws"},
+		{"value of a parameter", "func f[Op Group[int64]](op Op) {}", ""},
+		{"defined type", "type D Group[int64]", "D would lose the laws of Group[int64]"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := Load(project(t, map[string]string{"p.go": useSource + tt.source + "\n"}), "./...")
+			if tt.want == "" && err != nil {
+				t.Errorf("got %v", err)
+			}
+			if tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "\n")) {
+				t.Errorf("got %v, want one error with %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestUseOfOtherPackage checks that a proof outside the packages to check is
+// loaded if, and only if, they rely on it, and is not written by WriteFiles.
+func TestUseOfOtherPackage(t *testing.T) {
+	dir := project(t, map[string]string{
+		"p.go":   useSource,
+		"q/q.go": "package q\n\nimport \"p\"\n\nvar _ = p.Sum[p.Add](int64(1))\n",
+		"r/r.go": "package r\n\nimport \"p\"\n\nvar _ = p.Sum[p.Sub](int64(1))\n",
+	})
+	targets, err := Load(dir, "./q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Impl != "Add" || !targets[0].Dep {
+		t.Errorf("got %+v, want only Add as a dependency", targets)
+	}
+	if files, err := WriteFiles(targets); len(files) > 0 || err != nil {
+		t.Errorf("wrote %v, %v", files, err)
+	}
+	if _, err := Load(dir, "./r"); err == nil || !strings.Contains(err.Error(), "r.go:5:11: Sum needs a proof that p.Sub") {
+		t.Errorf("got %v", err)
 	}
 }
 

@@ -40,10 +40,11 @@ type loader struct {
 }
 
 type lawDecl struct {
-	pkg    *packages.Package
-	decl   *ast.FuncDecl
-	iface  *ast.Ident // the parameter that stands for the implementation
-	params []*types.TypeParam
+	pkg       *packages.Package
+	decl      *ast.FuncDecl
+	iface     *ast.Ident // the parameter that stands for the implementation
+	ifaceType ast.Expr
+	params    []*types.TypeParam
 }
 
 type proofDecl struct {
@@ -53,7 +54,9 @@ type proofDecl struct {
 }
 
 // Load finds every `//lawful:proof` in the packages that match patterns and
-// translates it, its laws and its methods to the IR.
+// translates it, its laws and its methods to the IR. It is an error if these
+// packages rely on laws without a proof. Proofs in other packages that they
+// rely on are loaded too.
 func Load(dir string, patterns ...string) ([]*Target, error) {
 	fset := token.NewFileSet()
 	roots, err := packages.Load(&packages.Config{
@@ -76,25 +79,51 @@ func Load(dir string, patterns ...string) ([]*Target, error) {
 		return nil, errors.Join(l.errs...)
 	}
 
-	var proofs []proofDecl
+	var claims []*claim
 	for _, path := range sortedKeys(l.pkgs) {
 		p := l.pkgs[path]
-		found := l.scan(p)
-		if slices.Contains(roots, p) {
-			proofs = append(proofs, found...)
+		root := slices.Contains(roots, p)
+		for _, d := range l.scan(p) {
+			before := len(l.errs)
+			c := l.claim(d)
+			if c != nil {
+				c.root = root
+				claims = append(claims, c)
+			} else if !root { // a use of it fails for want of a proof
+				l.errs = l.errs[:before]
+			}
+		}
+		if root {
 			l.rejectTestDirectives(p)
+		}
+	}
+	// Prefer proofs that are checked anyway.
+	slices.SortStableFunc(claims, func(a, b *claim) int {
+		if a.root == b.root {
+			return 0
+		} else if a.root {
+			return -1
+		}
+		return 1
+	})
+	for _, path := range sortedKeys(l.pkgs) {
+		if p := l.pkgs[path]; slices.Contains(roots, p) {
+			l.checkUses(p, claims)
 		}
 	}
 	var targets []*Target
 	seen := map[[2]string]token.Position{}
-	for _, d := range proofs {
-		t := l.target(d)
+	for _, c := range claims {
+		if !c.root && !c.used {
+			continue
+		}
+		t := l.target(c)
 		if t == nil {
 			continue
 		}
 		key := [2]string{t.LeanDir, t.Module}
 		if prev, dup := seen[key]; dup {
-			l.errorf(d.spec.Pos(), "%s is already used at %s; name the proof with %sproof Proofs.Name", t.Module, prev, directivePrefix)
+			l.errorf(c.spec.Pos(), "%s is already used at %s; name the proof with %sproof Proofs.Name", t.Module, prev, directivePrefix)
 			continue
 		}
 		seen[key] = t.Pos
@@ -235,7 +264,7 @@ func (l *loader) law(p *packages.Package, decl *ast.FuncDecl, c *ast.Comment) {
 			l.errorf(field.Pos(), "law %s must have exactly one named interface parameter", decl.Name.Name)
 			return
 		}
-		iface, d.iface = n, field.Names[0]
+		iface, d.iface, d.ifaceType = n, field.Names[0], field.Type
 	}
 	if iface == nil {
 		l.errorf(decl.Pos(), "law %s needs a parameter whose type is the interface it belongs to", decl.Name.Name)
@@ -260,7 +289,8 @@ func (l *loader) law(p *packages.Package, decl *ast.FuncDecl, c *ast.Comment) {
 	l.laws[iface.Obj()] = append(l.laws[iface.Obj()], d)
 }
 
-func (l *loader) target(d proofDecl) *Target {
+// claim reads the declaration that a proof directive is attached to.
+func (l *loader) claim(d proofDecl) *claim {
 	spec, info := d.spec, d.pkg.TypesInfo
 	if len(spec.Names) != 1 || spec.Names[0].Name != "_" || spec.Type == nil || len(spec.Values) != 1 {
 		l.errorf(spec.Pos(), "%sproof needs the form: var _ Interface = Type{}", directivePrefix)
@@ -276,8 +306,13 @@ func (l *loader) target(d proofDecl) *Target {
 		l.errorf(spec.Values[0].Pos(), "unsupported implementation %s: only non-generic named types, not pointers, are supported", info.TypeOf(spec.Values[0]))
 		return nil
 	}
-	if d.pkg.Module == nil {
-		l.errorf(spec.Pos(), "package %s is not in a module", d.pkg.PkgPath)
+	return &claim{proofDecl: d, iface: iface, impl: impl}
+}
+
+func (l *loader) target(d *claim) *Target {
+	spec, iface, impl := d.spec, d.iface, d.impl
+	if d.pkg.Module == nil || d.pkg.Module.Dir == "" {
+		l.errorf(spec.Pos(), "package %s is not in a module, or its module is vendored", d.pkg.PkgPath)
 		return nil
 	}
 	_, module := splitDirective(d.directive)
@@ -294,10 +329,13 @@ func (l *loader) target(d proofDecl) *Target {
 		LeanDir:   filepath.Join(d.pkg.Module.Dir, "lean"),
 		Impl:      impl.Obj().Name(),
 		Interface: types.TypeString(iface, types.RelativeTo(d.pkg.Types)),
+		Dep:       !d.root,
 	}
 	before := len(l.errs)
 	methods := map[string]*Func{}
-	l.collectLaws(t, impl, iface, methods, map[string]bool{})
+	for _, n := range l.lawful(iface) {
+		l.collectLaws(t, impl, n, methods)
+	}
 	if len(l.errs) > before {
 		return nil
 	}
@@ -329,13 +367,8 @@ func (l *loader) target(d proofDecl) *Target {
 	return t
 }
 
-// collectLaws adds the laws of iface and of every interface it embeds.
-func (l *loader) collectLaws(t *Target, impl, iface *types.Named, methods map[string]*Func, seen map[string]bool) {
-	if key := types.TypeString(iface, nil); seen[key] {
-		return
-	} else {
-		seen[key] = true
-	}
+// collectLaws adds the laws of iface itself, not of those it embeds.
+func (l *loader) collectLaws(t *Target, impl, iface *types.Named, methods map[string]*Func) {
 	for _, d := range l.laws[iface.Origin().Obj()] {
 		bind := map[*types.TypeParam]types.Type{}
 		for i, tp := range d.params {
@@ -352,11 +385,6 @@ func (l *loader) collectLaws(t *Target, impl, iface *types.Named, methods map[st
 		}
 		if f := tr.function(d.decl); f != nil {
 			t.Laws = append(t.Laws, &Law{Func: *f, Pos: l.fset.Position(d.decl.Pos())})
-		}
-	}
-	for e := range iface.Underlying().(*types.Interface).EmbeddedTypes() {
-		if n, ok := types.Unalias(e).(*types.Named); ok && types.IsInterface(n) {
-			l.collectLaws(t, impl, n, methods, seen)
 		}
 	}
 }

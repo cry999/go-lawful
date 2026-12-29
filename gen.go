@@ -22,7 +22,7 @@ globs = ["Proofs.+"]
 `
 
 // WriteFiles writes the generated definitions into the lean directory of each
-// target, so that an editor can check handwritten proofs against them. It
+// target except dependencies, so that an editor can check handwritten proofs against them. It
 // creates a Lake project there if there is none, and never touches Proofs.
 // It returns the files that it wrote.
 func WriteFiles(targets []*Target) ([]string, error) {
@@ -42,6 +42,9 @@ func WriteFiles(targets []*Target) ([]string, error) {
 		return errors.Is(err, os.ErrNotExist)
 	}
 	for _, t := range targets {
+		if t.Dep {
+			continue // its files may be in another module
+		}
 		if err := write(filepath.Join(t.LeanDir, moduleFile(t.GenModule())+".lean"), t.Generate()); err != nil {
 			return written, err
 		}
