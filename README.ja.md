@@ -48,6 +48,43 @@ group.go:31:5: IntAdd assoc (law at group.go:13:1): does not hold: counterexampl
 
 全体の例は[examples/group](examples/group)にあります。
 
+## 法則を満たす型だけを受け入れる
+
+interfaceを型制約として使うと、「法則を満たす型だけを受け入れる」という宣言になります。
+
+```go
+func Sum[Op Group[G], G any](xs []G) G {
+	var op Op
+	total := op.One()
+	for _, x := range xs {
+		total = op.Mul(total, x)
+	}
+	return total
+}
+
+var total = Sum[IntAdd]([]int64{1, 2, 3})
+```
+
+証明のない型を渡すと、使った行でエラーになります。たとえば`Sum[IntSub](xs)`の場合です。
+
+```console
+$ lawful check ./...
+/path/to/main.go:12:9: Sum needs a proof that IntSub satisfies the laws of Group[int64]; declare it with //lawful:proof
+```
+
+より強い法則は、interfaceを埋め込んだ別のinterfaceに付けます。
+
+```go
+type AbelianGroup[G any] interface{ Group[G] }
+
+//lawful:law
+func comm[G comparable](g AbelianGroup[G], a, b G) bool { return g.Mul(a, b) == g.Mul(b, a) }
+```
+
+`AbelianGroup`と`Group`はメソッドが同じなので、Goコンパイラは区別できませんが、lawfulは区別します。`AbelianGroup`の証明は`Group`の証明としても通用しますが、逆は通用しません。
+
+法則を持つinterfaceは、変数、引数、フィールドの型には使えません。証明のない型の値が入りうるためです。例外は、法則の関数が受け取るinterfaceの引数と、`//lawful:proof`を付けた`var _`だけです。
+
 ## 手書きの証明
 
 まずLeanが自動で証明を試みます。解けない法則は手で証明します。
@@ -71,7 +108,8 @@ theorem assoc : Law.assoc := by
 
 - 法則は、interfaceと同じパッケージに置きます。埋め込んだinterfaceの法則も検査します。
 - `//lawful:proof`の後の名前を省略すると、証明の名前は`Proofs.型名`です。
-- `//lawful:proof`を付けていない実装は検査しません。
+- `//lawful:proof`を付けていない実装は、法則を求める型引数として使った箇所でだけエラーになります。
+- 使用箇所を検査するのは、指定したパッケージだけです。依存先のパッケージと`_test.go`は対象外です。依存先にある証明に頼っている場合は、`lawful check`がその証明も検査します。
 
 ## 対応範囲
 
@@ -85,7 +123,7 @@ theorem assoc : Law.assoc := by
 
 ## 何を信頼しているか
 
-- Goからの変換（`load.go`、`translate.go`、`lean.go`）、Leanのカーネル、Goコンパイラを信頼します。
+- Goからの変換（`load.go`、`use.go`、`translate.go`、`lean.go`）、Leanのカーネル、Goコンパイラを信頼します。
 - 検査のたびに定義を作り直すので、`lean/LawfulGen`が古くても結果は変わりません。
 - `sorry`と、`propext`、`Classical.choice`、`Quot.sound`以外の公理に頼る証明は拒否します。`bv_decide`や`native_decide`の証明も対象です。
 - 証明ファイルのコンパイル中は任意のコードが動きます。信頼できない証明ファイルは検査しないでください。

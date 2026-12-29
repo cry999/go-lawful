@@ -25,6 +25,7 @@ type Target struct {
 	LeanDir   string // directory that holds the Lean files
 	Impl      string // Go name of the implementing type
 	Interface string // Go name of the interface
+	Dep       bool   // declared outside the packages to check, which rely on it
 	Methods   []*Func
 	Laws      []*Law
 }

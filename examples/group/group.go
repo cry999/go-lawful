@@ -24,15 +24,40 @@ func leftInv[G comparable](g Group[G], a G) bool {
 	return g.Mul(g.Inv(a), a) == g.One()
 }
 
+// AbelianGroup is a group whose operation commutes. Go cannot tell it from
+// Group, because the methods are the same, but lawful does.
+type AbelianGroup[G any] interface {
+	Group[G]
+}
+
+//lawful:law
+func comm[G comparable](g AbelianGroup[G], a, b G) bool {
+	return g.Mul(a, b) == g.Mul(b, a)
+}
+
+// Sum combines xs with Op. The constraint says that Op must be a group, and
+// lawful reports calls such as Sum[T](xs) if T has no proof of that.
+func Sum[Op Group[G], G any](xs []G) G {
+	var op Op
+	total := op.One()
+	for _, x := range xs {
+		total = op.Mul(total, x)
+	}
+	return total
+}
+
 // IntAdd is int64 under addition. Overflow wraps around, so it is a group.
 type IntAdd struct{}
 
 //lawful:proof Proofs.IntAdd
-var _ Group[int64] = IntAdd{}
+var _ AbelianGroup[int64] = IntAdd{}
 
 func (IntAdd) Mul(a, b int64) int64 { return a + b }
 func (IntAdd) One() int64           { return 0 }
 func (IntAdd) Inv(a int64) int64    { return -a }
+
+// Total adds up xs.
+func Total(xs []int64) int64 { return Sum[IntAdd](xs) }
 
 // Xor is bool under exclusive or.
 type Xor struct{}

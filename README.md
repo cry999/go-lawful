@@ -48,6 +48,43 @@ group.go:31:5: IntAdd assoc (law at group.go:13:1): does not hold: counterexampl
 
 See [examples/group](examples/group) for the full example.
 
+## Requiring laws
+
+To accept only types that satisfy the laws, use the interface as a type constraint.
+
+```go
+func Sum[Op Group[G], G any](xs []G) G {
+	var op Op
+	total := op.One()
+	for _, x := range xs {
+		total = op.Mul(total, x)
+	}
+	return total
+}
+
+var total = Sum[IntAdd]([]int64{1, 2, 3})
+```
+
+A type argument without a proof is an error where it is used. For example, for `Sum[IntSub](xs)`:
+
+```console
+$ lawful check ./...
+/path/to/main.go:12:9: Sum needs a proof that IntSub satisfies the laws of Group[int64]; declare it with //lawful:proof
+```
+
+For stronger laws, embed the interface in a new one.
+
+```go
+type AbelianGroup[G any] interface{ Group[G] }
+
+//lawful:law
+func comm[G comparable](g AbelianGroup[G], a, b G) bool { return g.Mul(a, b) == g.Mul(b, a) }
+```
+
+The Go compiler cannot tell `AbelianGroup` from `Group`, because their methods are the same, but lawful does. A proof of `AbelianGroup` also counts as one of `Group`, but not the other way round.
+
+An interface with laws cannot be the type of a variable, parameter or field, because such a value could be of a type without a proof. The only exceptions are the interface parameter of a law and the `var _` of a `//lawful:proof`.
+
 ## Handwritten proofs
 
 Lean first tries to prove each law automatically. Laws that it cannot prove need a handwritten proof.
@@ -71,7 +108,8 @@ If there is a theorem with the same name as the law, it is checked instead of tr
 
 - A law must be in the same package as its interface. Laws of embedded interfaces are checked too.
 - If you leave out the name after `//lawful:proof`, the proof is called `Proofs.TypeName`.
-- Implementations without `//lawful:proof` are not checked.
+- An implementation without `//lawful:proof` is an error only where it is used as a type argument that needs the laws.
+- Uses are checked in the packages that you name, not in their dependencies or in `_test.go` files. If a use relies on a proof in a dependency, `lawful check` checks that proof too.
 
 ## Supported Go
 
@@ -85,7 +123,7 @@ Anything else is an error, including loops, assignments, division, function call
 
 ## What you have to trust
 
-- The translation from Go (`load.go`, `translate.go` and `lean.go`), the Lean kernel and the Go compiler.
+- The translation from Go (`load.go`, `use.go`, `translate.go` and `lean.go`), the Lean kernel and the Go compiler.
 - Every check generates the definitions afresh, so a stale `lean/LawfulGen` does not change the result.
 - Proofs that use `sorry`, or any axiom other than `propext`, `Classical.choice` and `Quot.sound`, are refused. This includes proofs by `bv_decide` and `native_decide`.
 - Compiling a proof file can run arbitrary code. Do not check proof files that you do not trust.
