@@ -9,9 +9,17 @@ type Group[G any] interface {
 	Inv(a G) G
 }
 
+// Assoc is a law of an operation alone. It can be claimed for a function, and
+// laws of interfaces can use it.
+//
+//lawful:law
+func Assoc[G comparable](mul func(G, G) G, a, b, c G) bool {
+	return mul(mul(a, b), c) == mul(a, mul(b, c))
+}
+
 //lawful:law
 func assoc[G comparable](g Group[G], a, b, c G) bool {
-	return g.Mul(g.Mul(a, b), c) == g.Mul(a, g.Mul(b, c))
+	return Assoc(g.Mul, a, b, c)
 }
 
 //lawful:law

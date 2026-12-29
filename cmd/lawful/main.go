@@ -1,4 +1,4 @@
-// Command lawful checks that Go types satisfy the laws of their interfaces.
+// Command lawful checks that Go types and functions satisfy their laws.
 //
 //	lawful check [packages]   prove every law, or fail
 //	lawful gen   [packages]   write the Lean definitions for handwritten proofs
