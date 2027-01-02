@@ -38,6 +38,8 @@ type loader struct {
 	laws map[*types.TypeName][]*lawDecl // by interface
 	// Laws without an interface: they hold or not for the functions passed.
 	funcLaws map[*types.Func]*lawDecl
+	claims   []*claim               // about types: declared ones, then those that uses imply
+	declared map[string][]proofDecl // by package path
 	errs     []error
 }
 
@@ -52,7 +54,7 @@ type lawDecl struct {
 
 type proofDecl struct {
 	pkg       *packages.Package
-	directive *ast.Comment
+	directive *ast.Comment   // nil if the declaration is not marked
 	spec      *ast.ValueSpec // a claim about a type, or
 	fn        *ast.FuncDecl  // a claim about functions
 }
@@ -64,10 +66,11 @@ func (d proofDecl) Pos() token.Pos {
 	return d.spec.Pos()
 }
 
-// Load finds every `//lawful:proof` in the packages that match patterns and
-// translates it, its laws and its methods to the IR. It is an error if these
-// packages rely on laws without a proof. Proofs in other packages that they
-// rely on are loaded too.
+// Load finds what the packages that match patterns claim, and translates the
+// laws and the methods or functions concerned to the IR. Claims are made by
+// declarations, `var _ Interface = Type{}` and `//lawful:proof`, and by every
+// type argument whose constraint has laws. Declarations in other packages that
+// these uses rely on are loaded too.
 func Load(dir string, patterns ...string) ([]*Target, error) {
 	fset := token.NewFileSet()
 	roots, err := packages.Load(&packages.Config{
@@ -79,7 +82,7 @@ func Load(dir string, patterns ...string) ([]*Target, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &loader{fset: fset, pkgs: map[string]*packages.Package{}, laws: map[*types.TypeName][]*lawDecl{}, funcLaws: map[*types.Func]*lawDecl{}}
+	l := &loader{fset: fset, pkgs: map[string]*packages.Package{}, laws: map[*types.TypeName][]*lawDecl{}, funcLaws: map[*types.Func]*lawDecl{}, declared: map[string][]proofDecl{}}
 	packages.Visit(roots, nil, func(p *packages.Package) {
 		l.pkgs[p.PkgPath] = p
 		for _, e := range p.Errors {
@@ -90,11 +93,16 @@ func Load(dir string, patterns ...string) ([]*Target, error) {
 		return nil, errors.Join(l.errs...)
 	}
 
-	var claims, funcClaims []*claim
+	// Whether a declaration is a claim depends on the laws of every package.
+	for _, path := range sortedKeys(l.pkgs) {
+		l.declared[path] = l.scan(l.pkgs[path])
+	}
+	var funcClaims []*claim
 	for _, path := range sortedKeys(l.pkgs) {
 		p := l.pkgs[path]
 		root := slices.Contains(roots, p)
-		for _, d := range l.scan(p) {
+		l.declared[path] = slices.DeleteFunc(l.declared[path], func(d proofDecl) bool { return d.directive == nil && !l.asserts(d) })
+		for _, d := range l.declared[path] {
 			if d.fn != nil {
 				if root { // nothing can rely on it, so skip it elsewhere
 					funcClaims = append(funcClaims, &claim{proofDecl: d, root: true})
@@ -105,8 +113,8 @@ func Load(dir string, patterns ...string) ([]*Target, error) {
 			c := l.claim(d)
 			if c != nil {
 				c.root = root
-				claims = append(claims, c)
-			} else if !root { // a use of it fails for want of a proof
+				l.claims = append(l.claims, c)
+			} else if !root { // a use of it is judged on its own
 				l.errs = l.errs[:before]
 			}
 		}
@@ -114,8 +122,8 @@ func Load(dir string, patterns ...string) ([]*Target, error) {
 			l.rejectTestDirectives(p)
 		}
 	}
-	// Prefer proofs that are checked anyway.
-	slices.SortStableFunc(claims, func(a, b *claim) int {
+	// Prefer claims that are checked anyway.
+	slices.SortStableFunc(l.claims, func(a, b *claim) int {
 		if a.root == b.root {
 			return 0
 		} else if a.root {
@@ -125,22 +133,23 @@ func Load(dir string, patterns ...string) ([]*Target, error) {
 	})
 	for _, path := range sortedKeys(l.pkgs) {
 		if p := l.pkgs[path]; slices.Contains(roots, p) {
-			l.checkUses(p, claims)
+			l.checkUses(p)
 		}
+	}
+	groups := l.groups()
+	for _, c := range funcClaims {
+		groups = append(groups, &group{claims: []*claim{c}})
 	}
 	var targets []*Target
 	seen := map[[2]string]token.Position{}
-	for _, c := range slices.Concat(claims, funcClaims) {
-		if !c.root && !c.used {
-			continue
-		}
-		t := l.target(c)
+	for _, g := range groups {
+		t := l.target(g)
 		if t == nil {
 			continue
 		}
 		key := [2]string{t.LeanDir, t.Module}
 		if prev, dup := seen[key]; dup {
-			l.errorf(c.Pos(), "%s is already used at %s; name the proof with %sproof Proofs.Name", t.Module, prev, directivePrefix)
+			l.errs = append(l.errs, &Error{t.Pos, fmt.Sprintf("%s is already used at %s; name the proof for %s with %sproof Proofs.Name on its declaration", t.Module, prev, t.Impl, directivePrefix)})
 			continue
 		}
 		seen[key] = t.Pos
@@ -157,7 +166,8 @@ func (l *loader) errorf(pos token.Pos, format string, args ...any) {
 }
 
 // scan collects the laws and proofs of a package, and rejects any directive
-// that is not attached to a declaration that can carry it.
+// that is not attached to a declaration that can carry it. The proofs include
+// unmarked `var _ T = x`, which are claims only if T has laws.
 func (l *loader) scan(p *packages.Package) []proofDecl {
 	var proofs []proofDecl
 	for _, f := range p.Syntax {
@@ -202,7 +212,8 @@ func (l *loader) scan(p *packages.Package) []proofDecl {
 					if !decl.Lparen.IsValid() {
 						doc = decl.Doc
 					}
-					if c := take(doc, "proof"); c != nil {
+					c := take(doc, "proof")
+					if c != nil || len(spec.Names) == 1 && spec.Names[0].Name == "_" && spec.Type != nil && len(spec.Values) == 1 {
 						proofs = append(proofs, proofDecl{pkg: p, directive: c, spec: spec})
 					}
 				}
@@ -320,7 +331,14 @@ func (l *loader) law(p *packages.Package, decl *ast.FuncDecl, c *ast.Comment) {
 	l.laws[iface.Obj()] = append(l.laws[iface.Obj()], d)
 }
 
-// claim reads the declaration that a proof directive is attached to.
+// asserts reports whether an unmarked `var _ T = x` claims laws.
+func (l *loader) asserts(d proofDecl) bool {
+	t := d.pkg.TypesInfo.TypeOf(d.spec.Type)
+	_, named := types.Unalias(t).(*types.Named)
+	return named && len(l.lawful(t)) > 0
+}
+
+// claim reads a declaration that claims the laws of an interface for a type.
 func (l *loader) claim(d proofDecl) *claim {
 	spec, info := d.spec, d.pkg.TypesInfo
 	if len(spec.Names) != 1 || spec.Names[0].Name != "_" || spec.Type == nil || len(spec.Values) != 1 {
@@ -332,85 +350,83 @@ func (l *loader) claim(d proofDecl) *claim {
 		l.errorf(spec.Type.Pos(), "%sproof needs a named interface type", directivePrefix)
 		return nil
 	}
-	impl, ok := types.Unalias(info.TypeOf(spec.Values[0])).(*types.Named)
-	if !ok || types.IsInterface(impl) || impl.TypeArgs().Len() > 0 {
-		l.errorf(spec.Values[0].Pos(), "unsupported implementation %s: only non-generic named types, not pointers, are supported", info.TypeOf(spec.Values[0]))
+	impl := implementation(info.TypeOf(spec.Values[0]))
+	if impl == nil {
+		l.errorf(spec.Values[0].Pos(), "unsupported implementation %s: %s", info.TypeOf(spec.Values[0]), implementationRule)
 		return nil
 	}
 	return &claim{proofDecl: d, iface: iface, impl: impl}
 }
 
-func (l *loader) target(d *claim) *Target {
-	if d.pkg.Module == nil || d.pkg.Module.Dir == "" {
-		l.errorf(d.Pos(), "package %s is not in a module, or its module is vendored", d.pkg.PkgPath)
+const implementationRule = "only non-generic named types, not pointers, are supported"
+
+// implementation returns t as a type whose laws can be proved, or nil.
+func implementation(t types.Type) *types.Named {
+	n, ok := types.Unalias(t).(*types.Named)
+	if !ok || types.IsInterface(n) || n.TypeArgs().Len() > 0 {
+		return nil
+	}
+	return n
+}
+
+// target translates claims that share their proofs: one about functions, or
+// any number about one type.
+func (l *loader) target(g *group) *Target {
+	d := g.claims[0]
+	dir, ok := l.leanDir(d)
+	if !ok {
 		return nil
 	}
 	before := len(l.errs)
-	t := &Target{
-		Pos:     l.fset.Position(d.Pos()),
-		LeanDir: filepath.Join(d.pkg.Module.Dir, "lean"),
-		Dep:     !d.root,
-	}
+	t := &Target{Pos: l.fset.Position(d.at()), LeanDir: dir, Module: g.module, Dep: g.dep}
 	methods := map[string]*Func{}
-	var name string // of the proofs, by default
 	if d.fn != nil {
-		name = l.claimedLaws(t, d.proofDecl, methods)
+		name := l.claimedLaws(t, d.proofDecl, methods)
+		if len(l.errs) > before {
+			return nil
+		}
+		if t.Module, ok = l.module(d, name); !ok {
+			return nil
+		}
 	} else {
-		name = d.impl.Obj().Name()
-		t.Impl = name
-		t.Interface = types.TypeString(d.iface, types.RelativeTo(d.pkg.Types))
-		names := l.structureNames(d)
-		laws := map[string][]*Law{}
-		for _, n := range l.lawful(d.iface) {
-			s := names[n.String()]
-			before := len(t.Laws)
-			l.collectLaws(t, d.impl, n, methods)
-			laws[s] = t.Laws[before:]
-			for _, law := range laws[s] {
-				law.Structure = s
-			}
-		}
-		for _, n := range interfaces(d.iface) {
-			s := Structure{Name: names[n.String()]}
-			for _, m := range l.lawful(n) {
-				s.Laws = append(s.Laws, laws[names[m.String()]]...)
-			}
-			if len(s.Laws) > 0 {
-				t.Structures = append(t.Structures, s)
-			}
-		}
+		t.Impl = d.impl.Obj().Name()
+		t.Declared = slices.ContainsFunc(g.claims, func(c *claim) bool { return c.spec != nil })
+		l.structures(t, g, methods)
 	}
 	if len(l.errs) > before {
+		if !slices.ContainsFunc(g.claims, func(c *claim) bool { return c.root && c.declared() }) {
+			// The reason may be far from the code that the user wrote.
+			for _, err := range l.errs[before:] {
+				if e, ok := err.(*Error); ok {
+					e.Msg += fmt.Sprintf(" (%s needs laws at %s)", t.Impl, t.Pos)
+				}
+			}
+		}
 		return nil
 	}
 	if len(t.Laws) == 0 {
-		l.errorf(d.Pos(), "%s has no laws", t.Interface)
+		l.errorf(d.at(), "%s has no laws", types.TypeString(d.iface, types.RelativeTo(d.pkg.Types)))
 		return nil
 	}
-	_, module := splitDirective(d.directive)
-	if module == "" {
-		module = "Proofs." + name
-	}
-	if !moduleRE.MatchString(module) {
-		l.errorf(d.directive.Pos(), "bad proof name %q: want Proofs.Name, with each part starting with A-Z", module)
-		return nil
-	}
-	t.Module = module
 	for name := range methods {
 		if reserved[name] {
-			l.errorf(d.Pos(), "the name %s clashes with a word that Lean uses", name)
+			l.errorf(d.at(), "the name %s clashes with a word that Lean uses", name)
 		}
 	}
 	names := map[string]token.Position{}
 	for _, law := range t.Laws {
 		if prev, dup := names[law.Name]; dup {
-			l.errorf(d.Pos(), "two laws are named %s: %s and %s", law.Name, prev, law.Pos)
+			hint := ""
+			if len(g.claims) > 1 {
+				hint = fmt.Sprintf("; to keep their proofs apart, declare one of the interfaces with %sproof Proofs.Name", directivePrefix)
+			}
+			l.errorf(d.at(), "two laws are named %s: %s and %s%s", law.Name, prev, law.Pos, hint)
 		}
 		if methods[law.Name] != nil {
-			l.errorf(d.Pos(), "law %s has the same name as a method or function; rename the law", law.Name)
+			l.errorf(d.at(), "law %s has the same name as a method or function; rename the law", law.Name)
 		}
 		if reserved[law.Name] {
-			l.errorf(d.Pos(), "law name %s clashes with a word that Lean uses; rename the law", law.Name)
+			l.errorf(d.at(), "law name %s clashes with a word that Lean uses; rename the law", law.Name)
 		}
 		names[law.Name] = law.Pos
 	}
@@ -420,10 +436,47 @@ func (l *loader) target(d *claim) *Target {
 	return t
 }
 
-// structureNames names the interfaces that a claim is about, by their full
-// type. A name is as short as Group unless two of them share it.
-func (l *loader) structureNames(d *claim) map[string]string {
-	all := interfaces(d.iface)
+// structures adds the interfaces that the claims of g are about, with their
+// laws and the places that need them.
+func (l *loader) structures(t *Target, g *group, methods map[string]*Func) {
+	var all []*types.Named
+	for _, c := range g.claims {
+		for _, n := range interfaces(c.iface) {
+			if !slices.ContainsFunc(all, func(m *types.Named) bool { return types.Identical(m, n) }) {
+				all = append(all, n)
+			}
+		}
+	}
+	names := structureNames(all, g.claims[0].pkg.Types)
+	laws := map[string][]*Law{}
+	for _, n := range all {
+		if len(l.laws[n.Origin().Obj()]) == 0 {
+			continue
+		}
+		s := names[n.String()]
+		before := len(t.Laws)
+		l.collectLaws(t, g.claims[0].impl, n, methods)
+		laws[s] = t.Laws[before:]
+		needed := l.needed(g, n)
+		for _, law := range laws[s] {
+			law.Structure = s
+			law.Needed = needed
+		}
+	}
+	for _, n := range all {
+		s := Structure{Name: names[n.String()]}
+		for _, m := range l.lawful(n) {
+			s.Laws = append(s.Laws, laws[names[m.String()]]...)
+		}
+		if len(s.Laws) > 0 {
+			t.Structures = append(t.Structures, s)
+		}
+	}
+}
+
+// structureNames names interfaces by their full type. A name is as short as
+// Group unless two of them share it.
+func structureNames(all []*types.Named, pkg *types.Package) map[string]string {
 	count := map[string]int{}
 	for _, n := range all {
 		count[n.Obj().Name()]++
@@ -432,7 +485,7 @@ func (l *loader) structureNames(d *claim) map[string]string {
 	for _, n := range all {
 		name := n.Obj().Name()
 		if count[name] > 1 {
-			name = types.TypeString(n, types.RelativeTo(d.pkg.Types))
+			name = types.TypeString(n, types.RelativeTo(pkg))
 		}
 		names[n.String()] = name
 	}

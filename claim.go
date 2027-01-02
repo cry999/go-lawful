@@ -6,8 +6,6 @@ import (
 	"go/types"
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 const funcClaimForm = "func _(a, b T) bool { return Law(f, a, b) }"
@@ -19,7 +17,7 @@ const funcClaimForm = "func _(a, b T) bool { return Law(f, a, b) }"
 //
 // and adds its laws, which && may join, and functions to the target. Being Go
 // code, the claim is type-checked, and editors can follow and rename the names
-// in it. It returns the default name of the proofs.
+// in it. It returns the function that names the proofs by default.
 func (l *loader) claimedLaws(t *Target, d proofDecl, methods map[string]*Func) string {
 	sig := d.pkg.TypesInfo.Defs[d.fn.Name].Type().(*types.Signature)
 	var result ast.Expr
@@ -68,9 +66,7 @@ func (l *loader) claimedLaws(t *Target, d proofDecl, methods map[string]*Func) s
 	if len(names) == 0 {
 		return ""
 	}
-	name := names[0][strings.LastIndex(names[0], ".")+1:]
-	r, size := utf8.DecodeRuneInString(name)
-	return string(unicode.ToUpper(r)) + name[size:]
+	return names[0][strings.LastIndex(names[0], ".")+1:]
 }
 
 // conjuncts splits e at &&.

@@ -88,7 +88,7 @@ func load(patterns []string) ([]*lawful.Target, error) {
 	}
 	targets, err := lawful.Load("", patterns...)
 	if err == nil && len(targets) == 0 {
-		err = fmt.Errorf("no //lawful:proof found in %s", strings.Join(patterns, " "))
+		err = fmt.Errorf("nothing claims any laws in %s: found no type argument whose constraint has laws, no var _ Interface = Type{} and no //lawful:proof", strings.Join(patterns, " "))
 	}
 	return targets, err
 }
@@ -133,11 +133,18 @@ func report(stdout, stderr io.Writer, results []lawful.Result, color bool) int {
 		if r.Law.Structure != "" {
 			law = r.Law.Structure + "." + law
 		}
-		line := fmt.Sprintf("%s: %s: %s is not proved", short(r.Target.Pos), r.Target.Impl, law)
+		needed := r.Law.Needed
+		if len(needed) == 0 {
+			needed = []token.Position{r.Target.Pos}
+		}
+		line := fmt.Sprintf("%s: %s: %s is not proved", short(needed[0]), r.Target.Impl, law)
 		if color {
 			line = "\x1b[31m" + line + "\x1b[0m"
 		}
 		fmt.Fprintf(stderr, "%s\n\tlaw at %s: %s\n", line, short(r.Law.Pos), r.Detail)
+		for _, pos := range needed[1:] {
+			fmt.Fprintf(stderr, "\talso needed at %s\n", short(pos))
+		}
 	}
 	if len(failed) > 0 {
 		return 1

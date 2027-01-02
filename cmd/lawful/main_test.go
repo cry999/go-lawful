@@ -20,6 +20,9 @@ func TestReport(t *testing.T) {
 	}
 	comm, idem := law("", "Comm", 9), law("", "Idem", 12)
 	fn := &lawful.Target{Impl: "add", Laws: []*lawful.Law{comm, idem}, Pos: token.Position{Filename: "f.go", Line: 1, Column: 1}}
+	sub := law("Magma", "sub", 20)
+	sub.Needed = []token.Position{{Filename: "u.go", Line: 4, Column: 1}, {Filename: "u.go", Line: 7, Column: 1}}
+	used := target("T", 9, lawful.Structure{Name: "Magma", Laws: []*lawful.Law{sub}})
 	const why = "does not hold: counterexample a = 1"
 	// results gives every law of t the status Auto, except those that fail.
 	results := func(t *lawful.Target, fail ...*lawful.Law) (rs []lawful.Result) {
@@ -46,6 +49,8 @@ func TestReport(t *testing.T) {
 		{"embedded law fails", results(target("T", 9, group, monoid), assoc), true, "",
 			"\x1b[31mt.go:9:5: T: Monoid.assoc is not proved\x1b[0m\n\tlaw at laws.go:3:1: " + why + "\n"},
 		{"two proofs for a type", append(results(target("T", 9, monoid)), results(target("T", 12, group, monoid))...), false, "T satisfies Monoid, Group\n", ""},
+		{"used twice", results(used, sub), false, "",
+			"u.go:4:1: T: Magma.sub is not proved\n\tlaw at laws.go:20:1: " + why + "\n\talso needed at u.go:7:1\n"},
 		{"functions", results(fn, idem), false, "add satisfies Comm\n",
 			"f.go:1:1: add: Idem is not proved\n\tlaw at laws.go:12:1: " + why + "\n"},
 	} {

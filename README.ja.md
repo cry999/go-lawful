@@ -6,7 +6,7 @@ Goのinterfaceや関数に代数法則（結合律、単位元、逆元など）
 
 ## 使い方
 
-法則は普通のGo関数として書き、`//lawful:law`を付けます。実装する型の宣言には`//lawful:proof`を付けます。
+法則は普通のGo関数として書き、`//lawful:law`を付けます。そのinterfaceを型制約として使うと、渡した型ごとに、lawfulが法則を証明します。
 
 ```go
 type Group[G any] interface {
@@ -20,13 +20,25 @@ func assoc[G comparable](g Group[G], a, b, c G) bool {
 	return g.Mul(g.Mul(a, b), c) == g.Mul(a, g.Mul(b, c))
 }
 
+func Sum[Op Group[G], G any](xs []G) G {
+	var op Op
+	total := op.One()
+	for _, x := range xs {
+		total = op.Mul(total, x)
+	}
+	return total
+}
+
 type IntAdd struct{}
 
-//lawful:proof Proofs.IntAdd
-var _ Group[int64] = IntAdd{}
-
 func (IntAdd) Mul(a, b int64) int64 { return a + b }
+func (IntAdd) One() int64           { return 0 }
+func (IntAdd) Inv(a int64) int64    { return -a }
+
+var total = Sum[IntAdd]([]int64{1, 2, 3}) // IntAddは群でなければならない
 ```
+
+Goの普通のinterfaceと同じく、`IntAdd`の側で、どのinterfaceを満たすかを宣言する必要はありません。
 
 `lean`（v4.33.0で確認）をPATHに置いて実行します。[elan](https://github.com/leanprover/elan)を使う場合は、先にLean本体をダウンロードしておきます。そうしないと、最初の`lawful check`の中でダウンロードが始まり、時間切れになることがあります。
 
@@ -43,39 +55,22 @@ IntAdd satisfies Group
 
 型ごとに、法則をすべて満たすinterfaceを、埋め込まれたものも含めて並べます。関数の場合は、満たす法則を並べます。
 
-`Mul`を引き算に変えると、満たさない法則と反例を示して終了コード1で失敗します。端末では法則の行が赤字になります。色を消すには`NO_COLOR`を設定します。
+`Mul`を引き算に変えると、使った行、満たさない法則、反例を示して終了コード1で失敗します。端末では法則の行が赤字になります。色を消すには`NO_COLOR`を設定します。
 
 ```console
 $ lawful check ./...
-group.go:31:5: IntAdd: Group.assoc is not proved
+group.go:32:13: IntAdd: Group.assoc is not proved
 	law at group.go:13:1: does not hold: counterexample a = 0, b = 0, c = 1
 ```
 
 全体の例は[examples/group](examples/group)にあります。
 
-## 法則を満たす型だけを受け入れる
+## 法則を検査する場所
 
-interfaceを型制約として使うと、「法則を満たす型だけを受け入れる」という宣言になります。
+- **型引数**: `Sum[IntAdd](xs)`のような関数も、`var t SegTree[And, bool]`のような型も対象です。推論された型引数も検査します。ジェネリックなコードの中では、頼っている法則が型引数の制約に含まれている必要があります。
+- **宣言**: パッケージ直下に`var _ Group[int64] = IntAdd{}`と書くと、まだ使う場所がなくても検査します。ライブラリの作者が先に確かめるときに使います。
 
-```go
-func Sum[Op Group[G], G any](xs []G) G {
-	var op Op
-	total := op.One()
-	for _, x := range xs {
-		total = op.Mul(total, x)
-	}
-	return total
-}
-
-var total = Sum[IntAdd]([]int64{1, 2, 3})
-```
-
-証明のない型を渡すと、使った行でエラーになります。たとえば`Sum[IntSub](xs)`の場合です。
-
-```console
-$ lawful check ./...
-/path/to/main.go:12:9: Sum needs a proof that IntSub satisfies the laws of Group[int64]; declare it with //lawful:proof
-```
+同じ型は、何か所で使っても1回だけ証明します。法則が成り立たなければ、それを必要とする場所をすべて示します。ほかのモジュールの型も対象なので、そちらの変更で自分の検査が失敗することもあります。
 
 より強い法則は、interfaceを埋め込んだ別のinterfaceに付けます。
 
@@ -86,9 +81,9 @@ type AbelianGroup[G any] interface{ Group[G] }
 func comm[G comparable](g AbelianGroup[G], a, b G) bool { return g.Mul(a, b) == g.Mul(b, a) }
 ```
 
-`AbelianGroup`と`Group`はメソッドが同じなので、Goコンパイラは区別できませんが、lawfulは区別します。`AbelianGroup`の証明は`Group`の証明としても通用しますが、逆は通用しません。
+`AbelianGroup`と`Group`はメソッドが同じなので、Goコンパイラは区別できませんが、lawfulは区別します。`AbelianGroup`を求める関数では、`Group`の法則も検査します。
 
-法則を持つinterfaceは、変数、引数、フィールドの型には使えません。証明のない型の値が入りうるためです。例外は、法則の関数が受け取るinterfaceの引数と、`//lawful:proof`を付けた`var _`だけです。
+法則を持つinterfaceは、変数、引数、フィールドの型には使えません。法則を満たさない型の値が入りうるためです。例外は、法則の関数が受け取るinterfaceの引数と、`var _ Group[int64] = IntAdd{}`のような宣言だけです。
 
 ## 関数に法則を直接主張する
 
@@ -119,7 +114,7 @@ func _(a, b, c int64) bool { return Assoc(add, a, b, c) }
 まずLeanが自動で証明を試みます。解けない法則は手で証明します。
 
 1. `lawful gen ./...`を実行すると、Goモジュール直下の`lean/`に定義とLakeプロジェクトができます。
-2. `//lawful:proof Proofs.IntAdd`の証明は`lean/Proofs/IntAdd.lean`に書きます。`lawful gen`はこのファイルに触りません。
+2. 型`IntAdd`の証明は`lean/Proofs/IntAdd.lean`に書きます。`lawful gen`はこのファイルに触りません。`lawful check`はファイル名から証明を見つけます。
 
 ```lean
 import LawfulGen.Proofs.IntAdd
@@ -133,13 +128,24 @@ theorem assoc : Law.assoc := by
 
 法則と同じ名前の定理があれば、自動証明の代わりにそれを検査します。
 
+定義されるのは、検査するパッケージが必要とする法則だけです。それ以外の法則の証明があると、コンパイルに失敗します。手で証明を書く場合は、型のそばに`var _ Group[int64] = IntAdd{}`のように宣言してください。宣言した法則は常に定義されます。
+
+ほかのモジュールの型の証明は、自分のモジュールに置きます。なければ、その型のモジュールにある証明を使います。
+
+同じ名前の型が2つある場合は、片方の宣言で証明に名前を付けます。この例の証明は`lean/Proofs/OtherAdd.lean`に書きます。
+
+```go
+//lawful:proof Proofs.OtherAdd
+var _ Group[int64] = other.IntAdd{}
+```
+
 ## 規則
 
 - interfaceの法則は、そのinterfaceと同じパッケージに置きます。埋め込んだinterfaceの法則も検査します。
-- `//lawful:proof`の後の名前を省略すると、証明の名前は`Proofs.型名`、関数`add`なら`Proofs.Add`です。
+- `var _`に付ける`//lawful:proof`は任意で、証明の名前を決めるためだけに使います。関数への主張では必須です。名前を省略すると`Proofs.型名`、関数`add`なら`Proofs.Add`になります。
+- 証明できるのは、ジェネリックでない名前付きの型だけです。ポインタは対象外です。メソッドは、埋め込んだフィールドのものではなく、その型自身のものに限ります。
 - 関数への主張では、自分の引数を1回ずつ法則に渡します。対象はパッケージ直下の、ジェネリックでない関数だけです。
-- `//lawful:proof`を付けていない実装は、法則を求める型引数として使った箇所でだけエラーになります。
-- 使用箇所を検査するのは、指定したパッケージだけです。依存先のパッケージと`_test.go`は対象外です。依存先にある証明に頼っている場合は、`lawful check`がその証明も検査します。
+- 使用箇所を検査するのは、指定したパッケージだけです。依存先のパッケージと`_test.go`は対象外です。依存先にある宣言に頼っている場合は、`lawful check`がその宣言も検査します。
 
 ## 対応範囲
 
