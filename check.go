@@ -36,7 +36,10 @@ type Result struct {
 	Detail string // why it failed
 }
 
-const leanTimeout = 60 * time.Second
+// leanTimeout limits each run of Lean. Tests shorten it.
+var leanTimeout = 60 * time.Second
+
+var errTimeout = errors.New("timed out")
 
 // Check requires a proof for every law of every target. It generates the Lean
 // definitions afresh from the targets and never trusts those on disk.
@@ -65,8 +68,16 @@ func checkGroup(ctx context.Context, leanDir string, targets []*Target) ([]Resul
 	defer os.RemoveAll(tmp)
 	w := &workspace{dir: tmp, leanDir: leanDir, built: map[string]error{}}
 
+	// If Lean comes from elan, its first run downloads Lean itself.
+	if out, err := w.run(ctx, "lean", "--version"); errors.Is(err, errTimeout) {
+		return nil, fmt.Errorf("Lean is not ready: %w\nelan may still be downloading it; run `lean --version` until it prints a version, then try again\n%s", err, out)
+	} else if err != nil {
+		return nil, fmt.Errorf("cannot run Lean: %w\n%s", err, out)
+	}
 	for _, t := range targets {
-		if out, err := w.compile(ctx, t.GenModule(), t.Generate()); err != nil {
+		if out, err := w.compile(ctx, t.GenModule(), t.Generate()); errors.Is(err, errTimeout) || ctx.Err() != nil {
+			return nil, fmt.Errorf("%s: compiling the generated Lean: %w\n%s", t.Pos, err, out)
+		} else if err != nil {
 			return nil, fmt.Errorf("%s: generated Lean does not compile (a bug in lawful): %w\n%s", t.Pos, err, out)
 		}
 	}
@@ -138,6 +149,7 @@ func moduleFile(module string) string {
 }
 
 func (w *workspace) run(ctx context.Context, name string, args ...string) (string, error) {
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, leanTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -146,8 +158,10 @@ func (w *workspace) run(ctx context.Context, name string, args ...string) (strin
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	if ctx.Err() != nil {
-		err = fmt.Errorf("%s gave up after %s", name, leanTimeout)
+	if parent.Err() != nil {
+		err = parent.Err()
+	} else if ctx.Err() != nil {
+		err = fmt.Errorf("%s %w after %s", name, errTimeout, leanTimeout)
 	}
 	return string(out) + stderr.String(), err
 }

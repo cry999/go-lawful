@@ -28,7 +28,12 @@ var _ Group[int64] = IntAdd{}
 func (IntAdd) Mul(a, b int64) int64 { return a + b }
 ```
 
-`lean`（v4.33.0で確認）をPATHに置いて実行します。
+`lean`（v4.33.0で確認）をPATHに置いて実行します。[elan](https://github.com/leanprover/elan)を使う場合は、先にLean本体をダウンロードしておきます。そうしないと、最初の`lawful check`の中でダウンロードが始まり、時間切れになることがあります。
+
+```console
+$ elan toolchain install leanprover/lean4:v4.33.0
+$ elan default leanprover/lean4:v4.33.0
+```
 
 ```console
 $ go install github.com/cry999/go-lawful/cmd/lawful@latest
