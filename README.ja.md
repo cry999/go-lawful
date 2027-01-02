@@ -38,17 +38,17 @@ $ elan default leanprover/lean4:v4.33.0
 ```console
 $ go install github.com/cry999/go-lawful/cmd/lawful@latest
 $ lawful check ./...
-ok    IntAdd assoc (automatic)
+IntAdd satisfies Group
 ```
 
-`Mul`を引き算に変えると、反例を示して終了コード1で失敗します。
+型ごとに、法則をすべて満たすinterfaceを、埋め込まれたものも含めて並べます。関数の場合は、満たす法則を並べます。
+
+`Mul`を引き算に変えると、満たさない法則と反例を示して終了コード1で失敗します。端末では法則の行が赤字になります。色を消すには`NO_COLOR`を設定します。
 
 ```console
 $ lawful check ./...
-FAIL  IntAdd assoc
-
-1 of 1 laws are not proved:
-group.go:31:5: IntAdd assoc (law at group.go:13:1): does not hold: counterexample a = 0, b = 0, c = 1
+group.go:31:5: IntAdd: Group.assoc is not proved
+	law at group.go:13:1: does not hold: counterexample a = 0, b = 0, c = 1
 ```
 
 全体の例は[examples/group](examples/group)にあります。

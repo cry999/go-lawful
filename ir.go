@@ -23,13 +23,21 @@ const (
 // laws they are passed to.
 type Target struct {
 	Pos       token.Position
-	Module    string  // Lean name of the proofs, such as "Proofs.IntAdd"
-	LeanDir   string  // directory that holds the Lean files
-	Impl      string  // Go name of the implementing type, or of the functions
-	Interface string  // Go name of the interface; empty for functions
-	Dep       bool    // declared outside the packages to check, which rely on it
-	Methods   []*Func // the methods or functions that the laws are about
-	Laws      []*Law
+	Module    string // Lean name of the proofs, such as "Proofs.IntAdd"
+	LeanDir   string // directory that holds the Lean files
+	Impl      string // Go name of the implementing type, or of the functions
+	Interface string // Go name of the interface; empty for functions
+	// The interface and those with laws that it embeds; empty for functions.
+	Structures []Structure
+	Dep        bool    // declared outside the packages to check, which rely on it
+	Methods    []*Func // the methods or functions that the laws are about
+	Laws       []*Law
+}
+
+// Structure is an interface that stands for an algebraic structure.
+type Structure struct {
+	Name string
+	Laws []*Law // including those of embedded interfaces
 }
 
 // Func is a pure, total function. Its body is a single expression because the
@@ -45,7 +53,8 @@ type Func struct {
 // Law is a boolean function that must hold for all arguments.
 type Law struct {
 	Func
-	Pos token.Position
+	Pos       token.Position
+	Structure string // name of the structure that declares it; empty for functions
 }
 
 // Param is a function parameter. Lean is unique within the function and is

@@ -38,17 +38,17 @@ $ elan default leanprover/lean4:v4.33.0
 ```console
 $ go install github.com/cry999/go-lawful/cmd/lawful@latest
 $ lawful check ./...
-ok    IntAdd assoc (automatic)
+IntAdd satisfies Group
 ```
 
-If you change `Mul` to subtraction, the check shows a counterexample and exits with status 1.
+Each type is listed with the interfaces whose laws it satisfies, including embedded ones. For a function, the laws are listed instead.
+
+If you change `Mul` to subtraction, the check names the law that fails, in red on a terminal, shows a counterexample and exits with status 1. Set `NO_COLOR` to turn the color off.
 
 ```console
 $ lawful check ./...
-FAIL  IntAdd assoc
-
-1 of 1 laws are not proved:
-group.go:31:5: IntAdd assoc (law at group.go:13:1): does not hold: counterexample a = 0, b = 0, c = 1
+group.go:31:5: IntAdd: Group.assoc is not proved
+	law at group.go:13:1: does not hold: counterexample a = 0, b = 0, c = 1
 ```
 
 See [examples/group](examples/group) for the full example.
