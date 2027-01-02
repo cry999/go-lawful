@@ -10,7 +10,8 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// claim is what a proofDecl says: impl satisfies every law of iface.
+// claim is what a proofDecl says: impl satisfies every law of iface. Both are
+// nil for a claim about functions, which claimedLaws reads.
 type claim struct {
 	proofDecl
 	iface *types.Named
@@ -70,7 +71,7 @@ func (l *loader) checkUses(p *packages.Package, claims []*claim) {
 				allowConstraints(allowed, n.TypeParams)
 				if _, literal := ast.Unparen(n.Type).(*ast.InterfaceType); literal || n.Assign.IsValid() {
 					allow(allowed, n.Type)
-				} else if id := typeName(n.Type); id != nil && len(l.lawful(p.TypesInfo.TypeOf(n.Type))) > 0 {
+				} else if id := nameOf(n.Type); id != nil && len(l.lawful(p.TypesInfo.TypeOf(n.Type))) > 0 {
 					allowed[id] = true
 					l.errorf(id.Pos(), "%s would lose the laws of %s; embed it instead: type %[1]s interface{ %[2]s }", n.Name.Name, types.ExprString(n.Type))
 				}
@@ -88,17 +89,17 @@ func (l *loader) checkUses(p *packages.Package, claims []*claim) {
 	}
 }
 
-// typeName returns the identifier that names the type e, if any.
-func typeName(e ast.Expr) *ast.Ident {
+// nameOf returns the identifier that names the type or function e, if any.
+func nameOf(e ast.Expr) *ast.Ident {
 	switch e := ast.Unparen(e).(type) {
 	case *ast.Ident:
 		return e
 	case *ast.SelectorExpr:
 		return e.Sel
 	case *ast.IndexExpr:
-		return typeName(e.X)
+		return nameOf(e.X)
 	case *ast.IndexListExpr:
-		return typeName(e.X)
+		return nameOf(e.X)
 	}
 	return nil
 }
@@ -112,7 +113,7 @@ func allow(allowed map[*ast.Ident]bool, e ast.Expr) {
 				allow(allowed, f.Type)
 			}
 		}
-	} else if id := typeName(e); id != nil {
+	} else if id := nameOf(e); id != nil {
 		allowed[id] = true
 	}
 }

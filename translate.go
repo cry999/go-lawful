@@ -18,12 +18,15 @@ import (
 // constructs and reports everything else.
 type translator struct {
 	*loader
-	pkg    *packages.Package
-	where  string
-	bind   map[*types.TypeParam]types.Type // laws only
-	iface  types.Object                    // laws only: the implementation parameter
+	pkg   *packages.Package
+	where string
+	vars  map[types.Object]Expr
+	// The rest is for laws only.
+	bind   map[*types.TypeParam]types.Type
+	iface  types.Object // the implementation parameter, if any
 	method func(name string, pos token.Pos) *Func
-	vars   map[types.Object]Param
+	funcs  map[types.Object]*Func // what the function parameters stand for
+	inside []*lawDecl             // the laws being expanded, to detect recursion
 	failed bool
 }
 
@@ -42,17 +45,17 @@ func (t *translator) function(decl *ast.FuncDecl) *Func {
 		t.unsupported(decl.Pos(), "only functions with fixed parameters and one result are supported")
 		return nil
 	}
-	f := &Func{Name: decl.Name.Name, Result: t.typ(decl.Pos(), sig.Results().At(0).Type())}
-	t.vars = map[types.Object]Param{}
+	f := &Func{Name: decl.Name.Name, Go: decl.Name.Name, Result: t.typ(decl.Pos(), sig.Results().At(0).Type())}
+	t.vars = map[types.Object]Expr{}
 	i := 0
 	for v := range sig.Params().Variables() {
-		if v == t.iface {
+		if v == t.iface || t.funcs[v] != nil {
 			continue
 		}
 		p := Param{Go: v.Name(), Lean: leanVar(v.Name(), i), Type: t.typ(v.Pos(), v.Type())}
 		i++
 		f.Params = append(f.Params, p)
-		t.vars[v] = p
+		t.vars[v] = Var{p.Lean}
 	}
 	if t.failed {
 		return nil
@@ -133,8 +136,8 @@ func (t *translator) expr(e ast.Expr) Expr {
 	}
 	switch e := e.(type) {
 	case *ast.Ident:
-		if p, ok := t.vars[info.Uses[e]]; ok {
-			return Var{p.Lean}
+		if x, ok := t.vars[info.Uses[e]]; ok {
+			return x
 		}
 		t.unsupported(e.Pos(), "%s is not a parameter or a constant", e.Name)
 	case *ast.UnaryExpr:
@@ -160,28 +163,122 @@ func (t *translator) expr(e ast.Expr) Expr {
 	return nil
 }
 
-// call accepts only calls of the interface parameter's methods in a law.
+// call accepts only what a law may call: the methods of its interface
+// parameter, its function parameters, and laws on functions.
 func (t *translator) call(e *ast.CallExpr) Expr {
-	if sel, ok := e.Fun.(*ast.SelectorExpr); ok && t.iface != nil {
-		if x, ok := sel.X.(*ast.Ident); ok && t.pkg.TypesInfo.Uses[x] == t.iface {
-			f := t.method(sel.Sel.Name, sel.Pos())
-			if f == nil {
-				t.failed = true // implMethod reported the reason
-				return nil
-			}
-			if len(e.Args) != len(f.Params) {
-				t.unsupported(e.Pos(), "unsupported argument list")
-				return nil
-			}
-			c := Call{Method: f.Name}
-			for _, a := range e.Args {
-				c.Args = append(c.Args, t.expr(a))
-			}
-			return c
+	if id := nameOf(e.Fun); id != nil && len(t.inside) > 0 {
+		if fn, ok := t.pkg.TypesInfo.Uses[id].(*types.Func); ok && t.funcLaws[fn] != nil {
+			return t.expand(e, t.funcLaws[fn])
 		}
 	}
-	t.unsupported(e.Pos(), "function calls are not supported (a law may call only methods of its interface parameter)")
-	return nil
+	f, ok := t.callee(e.Fun)
+	if !ok {
+		t.unsupported(e.Pos(), "function calls are not supported (a law may call only methods of its interface parameter, its function parameters and laws on functions)")
+		return nil
+	}
+	if f == nil {
+		return nil
+	}
+	if len(e.Args) != len(f.Params) {
+		t.unsupported(e.Pos(), "unsupported argument list")
+		return nil
+	}
+	c := Call{Method: f.Name}
+	for _, a := range e.Args {
+		c.Args = append(c.Args, t.expr(a))
+	}
+	return c
+}
+
+// callee returns the function that e stands for in a law. It reports false if
+// e is not one that a law may use, and returns nil if the error is reported.
+func (t *translator) callee(e ast.Expr) (*Func, bool) {
+	switch e := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		f, ok := t.funcs[t.pkg.TypesInfo.Uses[e]]
+		return f, ok
+	case *ast.SelectorExpr:
+		if x, ok := e.X.(*ast.Ident); ok && t.iface != nil && t.pkg.TypesInfo.Uses[x] == t.iface {
+			f := t.method(e.Sel.Name, e.Pos())
+			if f == nil {
+				t.failed = true // implMethod reported the reason
+			}
+			return f, true
+		}
+	}
+	return nil, false
+}
+
+// expand replaces a call of a law on functions by the body of that law. The IR
+// has no binders and no effects, so arguments can be substituted as they are.
+func (t *translator) expand(e *ast.CallExpr, d *lawDecl) Expr {
+	if slices.Contains(t.inside, d) {
+		t.unsupported(e.Pos(), "law %s calls itself", d.decl.Name.Name)
+		return nil
+	}
+	tr, values := t.apply(e, d, func(a ast.Expr) *Func {
+		f, ok := t.callee(a)
+		if !ok {
+			t.unsupported(a.Pos(), "the function argument must be a method of the interface parameter or a function parameter")
+		}
+		return f
+	})
+	if tr == nil {
+		t.failed = true
+		return nil
+	}
+	tr.vars = map[types.Object]Expr{}
+	for _, v := range values {
+		tr.vars[v.param] = t.expr(v.arg)
+	}
+	if t.failed {
+		return nil
+	}
+	body := tr.stmts(d.decl.Body.List, d.decl.Body.Rbrace)
+	t.failed = tr.failed
+	return body
+}
+
+// value is an argument that is not a function.
+type value struct {
+	param types.Object
+	arg   ast.Expr
+}
+
+// apply returns a translator for the law d on functions as called by e, with
+// its type and function parameters bound, and the arguments for the rest. It
+// returns nil if it reported an error.
+func (t *translator) apply(e *ast.CallExpr, d *lawDecl, function func(ast.Expr) *Func) (*translator, []value) {
+	sig := d.pkg.TypesInfo.Defs[d.decl.Name].Type().(*types.Signature)
+	if len(e.Args) != sig.Params().Len() {
+		t.unsupported(e.Pos(), "unsupported argument list")
+		return nil, nil
+	}
+	tr := &translator{
+		loader: t.loader, pkg: d.pkg, where: "law " + d.decl.Name.Name,
+		bind: map[*types.TypeParam]types.Type{}, funcs: map[types.Object]*Func{},
+		inside: append(slices.Clone(t.inside), d),
+	}
+	args := t.pkg.TypesInfo.Instances[nameOf(e.Fun)].TypeArgs
+	for i := range sig.TypeParams().Len() {
+		arg := types.Unalias(args.At(i))
+		if tp, ok := arg.(*types.TypeParam); ok && t.bind[tp] != nil {
+			arg = t.bind[tp]
+		}
+		tr.bind[sig.TypeParams().At(i)] = arg
+	}
+	var values []value
+	for i, a := range e.Args {
+		v := sig.Params().At(i)
+		if !isFunc(v.Type()) {
+			values = append(values, value{v, a})
+		} else if f := function(a); f != nil {
+			tr.funcs[v] = f
+		} else {
+			return nil, nil
+		}
+	}
+	return tr, values
 }
 
 func describe(n ast.Node) string {
