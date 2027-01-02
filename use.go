@@ -2,8 +2,10 @@ package lawful
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"slices"
+	"strings"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -58,12 +60,8 @@ func (l *loader) checkUses(p *packages.Package, claims []*claim) {
 			}
 		}
 	}
-	for _, c := range claims {
-		if c.pkg == p {
-			allow(allowed, c.spec.Type)
-		}
-	}
 	for _, f := range p.Syntax {
+		l.checkAssertions(p, f, allowed)
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch n := n.(type) {
 			case *ast.FuncType:
@@ -172,6 +170,50 @@ func (l *loader) checkInstance(p *packages.Package, id *ast.Ident, args *types.T
 			claims[i].used = true
 		}
 	}
+}
+
+// checkAssertions allows the interfaces in `var _ Interface = Type{}` if it is
+// marked as a proof. If it is not, it reports that the mark is missing.
+func (l *loader) checkAssertions(p *packages.Package, f *ast.File, allowed map[*ast.Ident]bool) {
+	for _, decl := range f.Decls {
+		decl, ok := decl.(*ast.GenDecl)
+		if !ok || decl.Tok != token.VAR {
+			continue
+		}
+		for _, s := range decl.Specs {
+			spec := s.(*ast.ValueSpec)
+			doc := spec.Doc
+			if !decl.Lparen.IsValid() {
+				doc = decl.Doc
+			}
+			if spec.Type == nil {
+				continue
+			}
+			if hasProof(doc) {
+				allow(allowed, spec.Type) // claim reports any mistake in it
+				continue
+			}
+			if len(spec.Names) != 1 || spec.Names[0].Name != "_" || len(spec.Values) != 1 || len(l.lawful(p.TypesInfo.TypeOf(spec.Type))) == 0 {
+				continue
+			}
+			// Only what claim accepts, so that the advice works.
+			impl, ok := types.Unalias(p.TypesInfo.TypeOf(spec.Values[0])).(*types.Named)
+			_, named := types.Unalias(p.TypesInfo.TypeOf(spec.Type)).(*types.Named)
+			if !ok || !named || types.IsInterface(impl) || impl.TypeArgs().Len() > 0 {
+				continue
+			}
+			allow(allowed, spec.Type)
+			l.errorf(spec.Pos(), "%s has laws, but nothing proves them for %s; add %sproof on the line above this declaration",
+				types.ExprString(spec.Type), impl.Obj().Name(), directivePrefix)
+		}
+	}
+}
+
+func hasProof(doc *ast.CommentGroup) bool {
+	return doc != nil && slices.ContainsFunc(doc.List, func(c *ast.Comment) bool {
+		verb, _ := splitDirective(c)
+		return strings.HasPrefix(c.Text, directivePrefix) && verb == "proof"
+	})
 }
 
 // implies reports whether the laws of the interface t include those of want.

@@ -8,8 +8,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cry999/go-lawful/testdata/ops"
 )
@@ -156,6 +158,36 @@ cheat Proofs.T.leftOne Proofs.T.Law.leftOne
 	}
 }
 
+// TestLeanTimeout checks that a slow Lean, which may be elan downloading the
+// real one, is not reported as a bug in lawful.
+func TestLeanTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script as lean")
+	}
+	targets, err := Load(project(t, map[string]string{"p.go": groupSource + addMethod}), "./...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(d time.Duration) { leanTimeout = d }(leanTimeout)
+	leanTimeout = time.Second
+	for _, tt := range []struct{ name, script, want string }{
+		{"download", "echo info: downloading >&2\nexec sleep 30", "Lean is not ready: lean timed out after 1s\nelan may still be downloading it; run `lean --version` until it prints a version, then try again\ninfo: downloading"},
+		{"compile", "[ \"$1\" = --version ] || exec sleep 30", "p.go:17:5: compiling the generated Lean: lean timed out after 1s"},
+		{"broken", "echo no default toolchain >&2\nexit 1", "cannot run Lean: exit status 1\nno default toolchain"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bin := t.TempDir()
+			if err := os.WriteFile(filepath.Join(bin, "lean"), []byte("#!/bin/sh\n"+tt.script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if _, err := Check(context.Background(), targets); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("got %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
+
 const useSource = `package p
 
 type Group[G any] interface{ Mul(a, b G) G }
@@ -228,6 +260,10 @@ func TestUses(t *testing.T) {
 		{"pass on weaker", "func f[Op Group[G], G any](x G) G { return SumAny[Op](x) }", "SumAny needs the laws of Abelian[G], which the constraint of Op does not include"},
 		{"separate proofs", "type Both interface{ Group[int64]; Neg }\ntype Neg interface{ Mul(a, b int64) int64 }\n//lawful:law\nfunc neg(n Neg, a int64) bool { return n.Mul(a, 0) == a }\n//lawful:proof Proofs.PlainNeg\nvar _ Neg = Plain{}\nfunc f[Op Both]() {}\nfunc g() { f[Plain]() }", ""},
 		{"variable", "var v Group[int64]", "p.go:45:7: Group has laws, so it can only be used as a type constraint"},
+		{"forgotten proof", "var _ Group[int64] = Sub{}", "p.go:45:5: Group[int64] has laws, but nothing proves them for Sub; add //lawful:proof on the line above this declaration"},
+		{"forgotten proof in a group", "var (\n\t//lawful:proof Proofs.A\n\t_ Group[int64] = Add{}\n\t_ Group[int64] = Sub{}\n)", "p.go:48:2: Group[int64] has laws, but nothing proves them for Sub"},
+		{"pointer assertion", "var _ Group[int64] = &Sub{}", "Group has laws, so it can only"},
+		{"proof of a pointer", "//lawful:proof\nvar _ Group[int64] = &Sub{}", "not pointers"},
 		{"parameter", "func f(g Group[int64]) {}", "Group has laws"},
 		{"field", "type S struct{ Group[int64] }", "Group has laws"},
 		{"slice", "var v []Group[int64]", "Group has laws"},
