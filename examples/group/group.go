@@ -44,7 +44,7 @@ func comm[G comparable](g AbelianGroup[G], a, b G) bool {
 }
 
 // Sum combines xs with Op. The constraint says that Op must be a group, and
-// lawful reports calls such as Sum[T](xs) if T has no proof of that.
+// lawful proves that for T wherever it finds a call such as Sum[T](xs).
 func Sum[Op Group[G], G any](xs []G) G {
 	var op Op
 	total := op.One()
@@ -57,20 +57,19 @@ func Sum[Op Group[G], G any](xs []G) G {
 // IntAdd is int64 under addition. Overflow wraps around, so it is a group.
 type IntAdd struct{}
 
-//lawful:proof Proofs.IntAdd
 var _ AbelianGroup[int64] = IntAdd{}
 
 func (IntAdd) Mul(a, b int64) int64 { return a + b }
 func (IntAdd) One() int64           { return 0 }
 func (IntAdd) Inv(a int64) int64    { return -a }
 
-// Total adds up xs.
+// Total adds up xs. This use alone would make lawful prove that IntAdd is a
+// Group; the declaration above adds AbelianGroup.
 func Total(xs []int64) int64 { return Sum[IntAdd](xs) }
 
 // Xor is bool under exclusive or.
 type Xor struct{}
 
-//lawful:proof Proofs.Xor
 var _ Group[bool] = Xor{}
 
 func (Xor) Mul(a, b bool) bool { return a != b }

@@ -6,7 +6,7 @@ lawful attaches algebraic laws, such as associativity, units and inverses, to Go
 
 ## Usage
 
-Write each law as an ordinary Go function and mark it `//lawful:law`. Mark the declaration of an implementing type `//lawful:proof`.
+Write each law as an ordinary Go function and mark it `//lawful:law`. Then use the interface as a type constraint. lawful proves the laws for every type that you pass.
 
 ```go
 type Group[G any] interface {
@@ -20,13 +20,25 @@ func assoc[G comparable](g Group[G], a, b, c G) bool {
 	return g.Mul(g.Mul(a, b), c) == g.Mul(a, g.Mul(b, c))
 }
 
+func Sum[Op Group[G], G any](xs []G) G {
+	var op Op
+	total := op.One()
+	for _, x := range xs {
+		total = op.Mul(total, x)
+	}
+	return total
+}
+
 type IntAdd struct{}
 
-//lawful:proof Proofs.IntAdd
-var _ Group[int64] = IntAdd{}
-
 func (IntAdd) Mul(a, b int64) int64 { return a + b }
+func (IntAdd) One() int64           { return 0 }
+func (IntAdd) Inv(a int64) int64    { return -a }
+
+var total = Sum[IntAdd]([]int64{1, 2, 3}) // IntAdd must be a group
 ```
+
+As usual in Go, `IntAdd` does not have to say which interfaces it satisfies.
 
 Run it with `lean` (tested with v4.33.0) on your PATH. If you use [elan](https://github.com/leanprover/elan), download Lean first. Otherwise the first `lawful check` starts the download and can time out.
 
@@ -43,39 +55,22 @@ IntAdd satisfies Group
 
 Each type is listed with the interfaces whose laws it satisfies, including embedded ones. For a function, the laws are listed instead.
 
-If you change `Mul` to subtraction, the check names the law that fails, in red on a terminal, shows a counterexample and exits with status 1. Set `NO_COLOR` to turn the color off.
+If you change `Mul` to subtraction, the check points to the use, names the law that fails, in red on a terminal, shows a counterexample and exits with status 1. Set `NO_COLOR` to turn the color off.
 
 ```console
 $ lawful check ./...
-group.go:31:5: IntAdd: Group.assoc is not proved
+group.go:32:13: IntAdd: Group.assoc is not proved
 	law at group.go:13:1: does not hold: counterexample a = 0, b = 0, c = 1
 ```
 
 See [examples/group](examples/group) for the full example.
 
-## Requiring laws
+## Where laws are checked
 
-To accept only types that satisfy the laws, use the interface as a type constraint.
+- **Type arguments**: functions and types work alike, as in `Sum[IntAdd](xs)` and `var t SegTree[And, bool]`. Inferred type arguments count too. In generic code, the constraint of a type parameter must include the laws that the code relies on.
+- **Declarations**: `var _ Group[int64] = IntAdd{}` at package level checks a type before anything uses it, which is useful in a library.
 
-```go
-func Sum[Op Group[G], G any](xs []G) G {
-	var op Op
-	total := op.One()
-	for _, x := range xs {
-		total = op.Mul(total, x)
-	}
-	return total
-}
-
-var total = Sum[IntAdd]([]int64{1, 2, 3})
-```
-
-A type argument without a proof is an error where it is used. For example, for `Sum[IntSub](xs)`:
-
-```console
-$ lawful check ./...
-/path/to/main.go:12:9: Sum needs a proof that IntSub satisfies the laws of Group[int64]; declare it with //lawful:proof
-```
+Each type is proved once, however many uses it has. If a law fails, every place that needs it is listed. This also covers types from other modules, so a change there can make your check fail.
 
 For stronger laws, embed the interface in a new one.
 
@@ -86,9 +81,9 @@ type AbelianGroup[G any] interface{ Group[G] }
 func comm[G comparable](g AbelianGroup[G], a, b G) bool { return g.Mul(a, b) == g.Mul(b, a) }
 ```
 
-The Go compiler cannot tell `AbelianGroup` from `Group`, because their methods are the same, but lawful does. A proof of `AbelianGroup` also counts as one of `Group`, but not the other way round.
+The Go compiler cannot tell `AbelianGroup` from `Group`, because their methods are the same, but lawful does. A function that requires `AbelianGroup` checks the laws of `Group` too.
 
-An interface with laws cannot be the type of a variable, parameter or field, because such a value could be of a type without a proof. The only exceptions are the interface parameter of a law and the `var _` of a `//lawful:proof`.
+An interface with laws cannot be the type of a variable, parameter or field, because such a value could be of a type that breaks them. The only exceptions are the interface parameter of a law and a declaration such as `var _ Group[int64] = IntAdd{}`.
 
 ## Laws of a single function
 
@@ -119,7 +114,7 @@ See [examples/function](examples/function) for the full example.
 Lean first tries to prove each law automatically. Laws that it cannot prove need a handwritten proof.
 
 1. Run `lawful gen ./...` to write the definitions and a Lake project to `lean/` in the root of the Go module.
-2. Write the proof for `//lawful:proof Proofs.IntAdd` in `lean/Proofs/IntAdd.lean`. `lawful gen` never touches this file.
+2. Write the proofs for the type `IntAdd` in `lean/Proofs/IntAdd.lean`. `lawful gen` never touches this file, and `lawful check` finds it by its name.
 
 ```lean
 import LawfulGen.Proofs.IntAdd
@@ -133,13 +128,24 @@ theorem assoc : Law.assoc := by
 
 If there is a theorem with the same name as the law, it is checked instead of trying an automatic proof.
 
+Only the laws that the checked packages need are defined, so a proof of another law does not compile. If you write proofs by hand, declare the interfaces next to the type, as in `var _ Group[int64] = IntAdd{}`. These laws are then always defined.
+
+For a type from another module, put the proofs in your own module. If you have none, those in the module of the type are used.
+
+If two types have the same name, name the proofs of one of them on its declaration. They then go in `lean/Proofs/OtherAdd.lean`.
+
+```go
+//lawful:proof Proofs.OtherAdd
+var _ Group[int64] = other.IntAdd{}
+```
+
 ## Rules
 
 - The law of an interface must be in the same package as the interface. Laws of embedded interfaces are checked too.
-- If you leave out the name after `//lawful:proof`, the proof is called `Proofs.TypeName`, or for a function `add`, `Proofs.Add`.
+- On a `var _`, `//lawful:proof` is optional and only sets the name of the proofs. On a function it is required. The default name is `Proofs.TypeName`, or for a function `add`, `Proofs.Add`.
+- Only non-generic named types can be proved, not pointers to them. Their methods must be their own, not promoted from an embedded field.
 - A claim for functions must pass its own parameters to the law, each once. The functions must be package-level and not generic.
-- An implementation without `//lawful:proof` is an error only where it is used as a type argument that needs the laws.
-- Uses are checked in the packages that you name, not in their dependencies or in `_test.go` files. If a use relies on a proof in a dependency, `lawful check` checks that proof too.
+- Uses are checked in the packages that you name, not in their dependencies or in `_test.go` files. If a use relies on a declaration in a dependency, `lawful check` checks that declaration too.
 
 ## Supported Go
 

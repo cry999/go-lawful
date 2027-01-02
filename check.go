@@ -238,6 +238,9 @@ func (w *workspace) manual(ctx context.Context, t *Target) ([]Result, error) {
 			results[i].Detail = "the handwritten proofs do not compile"
 		}
 		results[0].Detail += ":\n" + err.Error()
+		if t.Impl != "" && len(t.Structures) > 0 && !t.Declared {
+			results[0].Detail += fmt.Sprintf("\nif they prove laws that are not needed here, declare those next to the type: var _ Interface = %s{}", t.Impl)
+		}
 		return results, nil
 	}
 	var pairs []string

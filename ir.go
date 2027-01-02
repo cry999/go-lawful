@@ -18,18 +18,18 @@ const (
 	Bool
 )
 
-// Target is one `//lawful:proof` declaration: a claim that a type satisfies
-// every law of the interface it is assigned to, or that functions satisfy the
-// laws they are passed to.
+// Target is what shares one file of proofs: the claims that a type satisfies
+// every law of some interfaces, or that functions satisfy the laws they are
+// passed to. Declarations make claims, and so do type arguments.
 type Target struct {
-	Pos       token.Position
-	Module    string // Lean name of the proofs, such as "Proofs.IntAdd"
-	LeanDir   string // directory that holds the Lean files
-	Impl      string // Go name of the implementing type, or of the functions
-	Interface string // Go name of the interface; empty for functions
-	// The interface and those with laws that it embeds; empty for functions.
+	Pos     token.Position // the first claim
+	Module  string         // Lean name of the proofs, such as "Proofs.IntAdd"
+	LeanDir string         // directory that holds the Lean files
+	Impl    string         // Go name of the implementing type, or of the functions
+	// The interfaces and those with laws that they embed; empty for functions.
 	Structures []Structure
-	Dep        bool    // declared outside the packages to check, which rely on it
+	Declared   bool    // some claim is a declaration, not only type arguments
+	Dep        bool    // the proofs belong to a package that is not checked itself
 	Methods    []*Func // the methods or functions that the laws are about
 	Laws       []*Law
 }
@@ -55,6 +55,9 @@ type Law struct {
 	Func
 	Pos       token.Position
 	Structure string // name of the structure that declares it; empty for functions
+	// The declarations and type arguments in the packages to check that need
+	// the law. Empty for functions, and if only a dependency claims it.
+	Needed []token.Position
 }
 
 // Param is a function parameter. Lean is unique within the function and is

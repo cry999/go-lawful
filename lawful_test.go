@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -234,35 +235,36 @@ func (f *Folder[Op, G]) Add(x G) { f.total = Sum[Op](f.total, x) }
 
 `
 
-// TestUses checks the places that rely on laws. The empty want means that
-// there is no error.
+// TestUses checks the places that rely on laws. A want is part of the only
+// error, or if it starts with @, a law that must be proved and the positions in
+// p.go that need it. The empty want means that only the declared claims are
+// checked, without an error.
 func TestUses(t *testing.T) {
-	const noGroup = "Sub satisfies the laws of Group[int64]"
 	for _, tt := range []struct{ name, source, want string }{
 		{"proved", "var _ = Sum[Add](int64(1))", ""},
-		{"no proof", "var _ = Sum[Sub](int64(1))", "p.go:45:9: Sum needs a proof that " + noGroup},
-		{"function value", "var _ func(...int64) int64 = Sum[Sub]", noGroup},
-		{"inferred", "func f[Op Group[int64]](Op) {}\nfunc g() { f(Sub{}) }", noGroup},
-		{"alias", "type S = Sub\nvar _ = Sum[S](int64(1))", noGroup},
+		{"no proof", "var _ = Sum[Sub](int64(1))", "@Sub Group.assoc 45:9"},
+		{"function value", "var _ func(...int64) int64 = Sum[Sub]", "@Sub Group.assoc 45:30"},
+		{"inferred", "func f[Op Group[int64]](Op) {}\nfunc g() { f(Sub{}) }", "@Sub Group.assoc 46:12"},
+		{"alias", "type S = Sub\nvar _ = Sum[S](int64(1))", "@Sub Group.assoc 46:9"},
 		{"pointer", "var _ = Sum[*Add](int64(1))", "*Add satisfies"},
-		{"promoted", "type E struct{ Add }\nvar _ = Sum[E](int64(1))", "E satisfies"},
+		{"promoted", "type E struct{ Add }\nvar _ = Sum[E](int64(1))", "E.Mul must be declared directly on E, not promoted from an embedded field (E needs laws at "},
 		{"interface", "type I interface{ Mul(a, b int64) int64 }\nvar _ = Sum[I](int64(1))", "I satisfies"},
-		{"generic type", "var _ Folder[Sub, int64]", noGroup},
+		{"generic type", "var _ Folder[Sub, int64]", "@Sub Group.assoc 45:7"},
 		{"generic type proved", "var _ Folder[Plain, int64]", ""},
-		{"generic alias", "type A[Op Group[int64]] = []Op\nvar _ A[Sub]", noGroup},
-		{"constraint alias", "type C[G any] = Group[G]\nfunc f[Op C[int64]]() {}\nfunc g() { f[Sub]() }", noGroup},
-		{"constraint literal", "func f[Op interface{ interface{ Group[int64] }; comparable }]() {}\nfunc g() { f[Sub]() }", noGroup},
-		{"generic method", "type M[G any] struct{}\nfunc (M[G]) F[Op Group[G]]() {}\nfunc g() { M[int64]{}.F[Sub]() }", noGroup},
+		{"generic alias", "type A[Op Group[int64]] = []Op\nvar _ A[Sub]", "@Sub Group.assoc 46:7"},
+		{"constraint alias", "type C[G any] = Group[G]\nfunc f[Op C[int64]]() {}\nfunc g() { f[Sub]() }", "@Sub Group.assoc 47:12"},
+		{"constraint literal", "func f[Op interface{ interface{ Group[int64] }; comparable }]() {}\nfunc g() { f[Sub]() }", "@Sub Group.assoc 46:12"},
+		{"generic method", "type M[G any] struct{}\nfunc (M[G]) F[Op Group[G]]() {}\nfunc g() { M[int64]{}.F[Sub]() }", "@Sub Group.assoc 47:23"},
 		{"generic method proved", "type M[G any] struct{}\nfunc (M[G]) F[Op Group[G]]() {}\nfunc g() { M[int64]{}.F[Add]() }", ""},
 		{"stronger is enough", "var _ = SumAny[Add](int64(1))", ""},
-		{"weaker is not", "var _ = SumAny[Plain](int64(1))", "Plain satisfies the laws of Abelian[int64]"},
+		{"weaker is not", "var _ = SumAny[Plain](int64(1))", "@Plain Abelian.comm 45:9"},
 		{"pass on", "func f[Op Abelian[G], G any](x G) G { return Sum[Op](x) }", ""},
 		{"pass on weaker", "func f[Op Group[G], G any](x G) G { return SumAny[Op](x) }", "SumAny needs the laws of Abelian[G], which the constraint of Op does not include"},
 		{"separate proofs", "type Both interface{ Group[int64]; Neg }\ntype Neg interface{ Mul(a, b int64) int64 }\n//lawful:law\nfunc neg(n Neg, a int64) bool { return n.Mul(a, 0) == a }\n//lawful:proof Proofs.PlainNeg\nvar _ Neg = Plain{}\nfunc f[Op Both]() {}\nfunc g() { f[Plain]() }", ""},
 		{"variable", "var v Group[int64]", "p.go:45:7: Group has laws, so it can only be used as a type constraint"},
-		{"forgotten proof", "var _ Group[int64] = Sub{}", "p.go:45:5: Group[int64] has laws, but nothing proves them for Sub; add //lawful:proof on the line above this declaration"},
-		{"forgotten proof in a group", "var (\n\t//lawful:proof Proofs.A\n\t_ Group[int64] = Add{}\n\t_ Group[int64] = Sub{}\n)", "p.go:48:2: Group[int64] has laws, but nothing proves them for Sub"},
-		{"pointer assertion", "var _ Group[int64] = &Sub{}", "Group has laws, so it can only"},
+		{"unmarked declaration", "var _ Group[int64] = Sub{}", "@Sub Group.assoc 45:5"},
+		{"unmarked declaration in a group", "var (\n\t//lawful:proof Proofs.A\n\t_ Group[int64] = Add{}\n\t_ Group[int64] = Sub{}\n)", "@Sub Group.assoc 48:2"},
+		{"pointer assertion", "var _ Group[int64] = &Sub{}", "not pointers"},
 		{"proof of a pointer", "//lawful:proof\nvar _ Group[int64] = &Sub{}", "not pointers"},
 		{"parameter", "func f(g Group[int64]) {}", "Group has laws"},
 		{"field", "type S struct{ Group[int64] }", "Group has laws"},
@@ -273,18 +275,122 @@ func TestUses(t *testing.T) {
 		{"literal", "var v interface{ Group[int64] }", "Group has laws"},
 		{"value alias", "type A = Group[int64]\nvar v A", "A has laws"},
 		{"value of a parameter", "func f[Op Group[int64]](op Op) {}", ""},
+		{"used twice", "var _ = Sum[Sub](int64(1))\nvar _ = Sum[Sub](int64(2))", "@Sub Group.assoc 45:9 46:9"},
+		{"declared and used", "var _ = Sum[Sub](int64(1))\nvar _ Group[int64] = Sub{}", "@Sub Group.assoc 46:5 45:9"},
+		{"weaker, then stronger", "var _ = Sum[Sub](int64(1))\nvar _ = SumAny[Sub](int64(1))", "@Sub Group.assoc 45:9 46:9"},
+		{"unexported", "type sub struct{ }\nfunc (sub) Mul(a, b int64) int64 { return a - b }\nvar _ = Sum[sub](int64(1))", "@sub Group.assoc 47:9"},
+		{"unsupported method", "type Div struct{ }\nfunc (Div) Mul(a, b int64) int64 { return a / b }\nvar _ = Sum[Div](int64(1))", "Div.Mul: operator / is not supported (Div needs laws at "},
+		{"declaration without laws", "type I interface{ Mul(a, b int64) int64 }\nvar _ I = Sub{}\nvar _ I = &Sub{}", ""},
+		{"interface value", "func f[Op Group[int64]](op Op) { var _ Group[int64] = op }", "Group has laws"},
+		{"declared interface value", "var x interface{ Mul(a, b int64) int64 }\nvar _ Group[int64] = x", "only non-generic named types"},
 		{"defined type", "type D Group[int64]", "D would lose the laws of Group[int64]"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := Load(project(t, map[string]string{"p.go": useSource + tt.source + "\n"}), "./...")
-			if tt.want == "" && err != nil {
-				t.Errorf("got %v", err)
+			targets, err := Load(project(t, map[string]string{"p.go": useSource + tt.source + "\n"}), "./...")
+			law, isLaw := strings.CutPrefix(tt.want, "@")
+			if tt.want != "" && !isLaw {
+				if err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "\n") {
+					t.Errorf("got %v, want one error with %q", err, tt.want)
+				}
+				return
 			}
-			if tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want) || strings.Contains(err.Error(), "\n")) {
-				t.Errorf("got %v, want one error with %q", err, tt.want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, target := range targets {
+				for _, l := range target.Laws {
+					s := target.Impl + " " + l.Structure + "." + l.Name
+					for _, pos := range l.Needed {
+						s += fmt.Sprintf(" %d:%d", pos.Line, pos.Column)
+					}
+					got = append(got, s)
+				}
+			}
+			if isLaw && !slices.Contains(got, law) {
+				t.Errorf("got laws %q, want %q", got, law)
+			}
+			if !isLaw && slices.ContainsFunc(targets, func(t *Target) bool { return t.Impl != "Add" && t.Impl != "Plain" }) {
+				t.Errorf("got laws %q, want only those of Add and Plain", got)
 			}
 		})
+	}
+}
+
+// TestProveUses checks laws that only a use claims, from Go source to Lean.
+func TestProveUses(t *testing.T) {
+	const source = useSource + "var _ = Sum[Sub](int64(1))\n"
+	good := strings.ReplaceAll(source, "return a - b", "return b + a")
+	const proof = "import LawfulGen.Proofs.Sub\nnamespace Proofs.Sub\ntheorem assoc : Law.assoc := by\n  intro a b c\n  simp only [Mul]\n  grind\n"
+	const commProof = proof + "theorem comm : Law.comm := by\n  intro a b\n  simp only [Mul]\n  grind\n"
+	// A module of its own for the type, with a proof or without.
+	dep := func(files map[string]string) map[string]string {
+		files["p.go"] = "package p\n\nimport (\n\t\"dep/alg\"\n\t\"dep/impl\"\n)\n\nvar _ = alg.Sum[impl.Sub](int64(1))\n"
+		files["dep/go.mod"] = "module dep\n\ngo 1.27\n"
+		files["dep/alg/alg.go"] = strings.Replace(useSource, "package p", "package alg", 1)
+		files["dep/impl/impl.go"] = "package impl\n\ntype Sub struct{}\n\nfunc (Sub) Mul(a, b int64) int64 { return b + a }\n"
+		return files
+	}
+	for _, tt := range []struct {
+		name   string
+		files  map[string]string
+		status Status
+		detail string
+	}{
+		{"holds", map[string]string{"p.go": good}, Auto, ""},
+		{"does not hold", map[string]string{"p.go": source}, Failed, "counterexample a = 0, b = 0, c = 1"},
+		{"handwritten", map[string]string{"p.go": good, "lean/Proofs/Sub.lean": proof}, Manual, ""},
+		{"handwritten for more laws", map[string]string{"p.go": good, "lean/Proofs/Sub.lean": commProof}, Failed, "var _ Interface = Sub{}"},
+		{"handwritten for more laws, declared", map[string]string{"p.go": good + "var _ Abelian[int64] = Sub{}\n", "lean/Proofs/Sub.lean": commProof}, Manual, ""},
+		{"other module", dep(map[string]string{}), Auto, ""},
+		{"other module, own proof", dep(map[string]string{"lean/Proofs/Sub.lean": proof, "dep/lean/Proofs/Sub.lean": "broken"}), Manual, ""},
+		{"other module, its proof", dep(map[string]string{"dep/lean/Proofs/Sub.lean": proof}), Manual, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			needLean(t)
+			dir := project(t, tt.files)
+			if tt.files["dep/go.mod"] != "" {
+				const mod = "module p\n\ngo 1.27\n\nrequire dep v0.0.0\n\nreplace dep => ./dep\n"
+				if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(mod), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			targets, err := Load(dir, ".")
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets = slices.DeleteFunc(targets, func(t *Target) bool { return t.Impl != "Sub" })
+			results, err := Check(context.Background(), targets)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(results) == 0 {
+				t.Fatal("no results")
+			}
+			for _, r := range results {
+				if r.Law.Name == "assoc" && (r.Status != tt.status || !strings.Contains(r.Detail, tt.detail)) {
+					t.Errorf("got status %d (%s), want %d (%s)", r.Status, r.Detail, tt.status, tt.detail)
+				}
+			}
+		})
+	}
+}
+
+// TestDeclaredNextToType checks that what the author of a type declares is
+// defined, so that handwritten proofs of it compile, wherever it is used.
+func TestDeclaredNextToType(t *testing.T) {
+	dir := project(t, map[string]string{
+		"p.go":   strings.Replace(useSource, "type Plain struct{}", "type Neg interface{ Mul(a, b int64) int64 }\n\n//lawful:law\nfunc neg(n Neg, a int64) bool { return n.Mul(a, 0) == a }\n\nvar _ Neg = Sub{}\n\ntype Plain struct{}", 1),
+		"q/q.go": "package q\n\nimport \"p\"\n\nvar _ = p.Sum[p.Sub](int64(1))\n",
+	})
+	targets, err := Load(dir, "./q")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || len(targets[0].Laws) != 2 {
+		t.Errorf("got %+v, want one target with assoc and neg", targets)
 	}
 }
 
@@ -306,8 +412,12 @@ func TestUseOfOtherPackage(t *testing.T) {
 	if files, err := WriteFiles(targets); len(files) > 0 || err != nil {
 		t.Errorf("wrote %v, %v", files, err)
 	}
-	if _, err := Load(dir, "./r"); err == nil || !strings.Contains(err.Error(), "r.go:5:11: Sum needs a proof that p.Sub") {
-		t.Errorf("got %v", err)
+	targets, err = Load(dir, "./r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 || targets[0].Impl != "Sub" || targets[0].Dep || filepath.Base(targets[0].Pos.Filename) != "r.go" {
+		t.Errorf("got %+v, want only Sub, at its use in r.go", targets)
 	}
 }
 
@@ -346,7 +456,7 @@ func TestLoadErrors(t *testing.T) {
 		{"law is a keyword", edit("func leftOne", "func theorem"), "law name theorem clashes"},
 		{"law named as method", edit("func leftOne", "func Mul"), "same name as a method"},
 		{"bad proof name", edit("//lawful:proof", "//lawful:proof Init"), "bad proof name"},
-		{"duplicate proof name", groupSource + addMethod + "//lawful:proof\nvar _ Group = T{}\n", "Proofs.T is already used"},
+		{"duplicate proof name", groupSource + addMethod + "//lawful:proof Proofs.T\nvar _ Group = U{}\ntype U struct{}\nfunc (U) One() int64 { return 0 }\nfunc (U) Mul(a, b int64) int64 { return a + b }\n", "Proofs.T is already used"},
 		{"type error", method("return true"), "cannot use true"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
