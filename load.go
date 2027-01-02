@@ -359,8 +359,25 @@ func (l *loader) target(d *claim) *Target {
 		name = d.impl.Obj().Name()
 		t.Impl = name
 		t.Interface = types.TypeString(d.iface, types.RelativeTo(d.pkg.Types))
+		names := l.structureNames(d)
+		laws := map[string][]*Law{}
 		for _, n := range l.lawful(d.iface) {
+			s := names[n.String()]
+			before := len(t.Laws)
 			l.collectLaws(t, d.impl, n, methods)
+			laws[s] = t.Laws[before:]
+			for _, law := range laws[s] {
+				law.Structure = s
+			}
+		}
+		for _, n := range interfaces(d.iface) {
+			s := Structure{Name: names[n.String()]}
+			for _, m := range l.lawful(n) {
+				s.Laws = append(s.Laws, laws[names[m.String()]]...)
+			}
+			if len(s.Laws) > 0 {
+				t.Structures = append(t.Structures, s)
+			}
 		}
 	}
 	if len(l.errs) > before {
@@ -401,6 +418,25 @@ func (l *loader) target(d *claim) *Target {
 		t.Methods = append(t.Methods, methods[name])
 	}
 	return t
+}
+
+// structureNames names the interfaces that a claim is about, by their full
+// type. A name is as short as Group unless two of them share it.
+func (l *loader) structureNames(d *claim) map[string]string {
+	all := interfaces(d.iface)
+	count := map[string]int{}
+	for _, n := range all {
+		count[n.Obj().Name()]++
+	}
+	names := map[string]string{}
+	for _, n := range all {
+		name := n.Obj().Name()
+		if count[name] > 1 {
+			name = types.TypeString(n, types.RelativeTo(d.pkg.Types))
+		}
+		names[n.String()] = name
+	}
+	return names
 }
 
 // collectLaws adds the laws of iface itself, not of those it embeds.

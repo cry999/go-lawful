@@ -9,27 +9,58 @@ import (
 )
 
 func TestReport(t *testing.T) {
-	target := &lawful.Target{Impl: "T", Pos: token.Position{Filename: "t.go", Line: 9, Column: 5}}
-	law := func(name string, line int) *lawful.Law {
-		return &lawful.Law{Func: lawful.Func{Name: name}, Pos: token.Position{Filename: "laws.go", Line: line, Column: 1}}
+	law := func(structure, name string, line int) *lawful.Law {
+		return &lawful.Law{Func: lawful.Func{Name: name}, Structure: structure, Pos: token.Position{Filename: "laws.go", Line: line, Column: 1}}
 	}
-	passed := lawful.Result{Target: target, Law: law("one", 3), Status: lawful.Auto}
-	failed := lawful.Result{Target: target, Law: law("assoc", 6), Detail: "does not hold: counterexample a = 1"}
-
-	var stdout, stderr strings.Builder
-	if code := report(&stdout, &stderr, []lawful.Result{passed, failed}); code != 1 {
-		t.Errorf("exit code %d, want 1", code)
+	assoc, inv := law("Monoid", "assoc", 3), law("Group", "inv", 6)
+	monoid := lawful.Structure{Name: "Monoid", Laws: []*lawful.Law{assoc}}
+	group := lawful.Structure{Name: "Group", Laws: []*lawful.Law{inv, assoc}}
+	target := func(impl string, line int, s ...lawful.Structure) *lawful.Target {
+		return &lawful.Target{Impl: impl, Structures: s, Laws: s[0].Laws, Pos: token.Position{Filename: "t.go", Line: line, Column: 5}}
 	}
-	if want := "ok    T one (automatic)\nFAIL  T assoc\n"; stdout.String() != want {
-		t.Errorf("stdout %q, want %q", stdout.String(), want)
+	comm, idem := law("", "Comm", 9), law("", "Idem", 12)
+	fn := &lawful.Target{Impl: "add", Laws: []*lawful.Law{comm, idem}, Pos: token.Position{Filename: "f.go", Line: 1, Column: 1}}
+	const why = "does not hold: counterexample a = 1"
+	// results gives every law of t the status Auto, except those that fail.
+	results := func(t *lawful.Target, fail ...*lawful.Law) (rs []lawful.Result) {
+		for _, l := range t.Laws {
+			r := lawful.Result{Target: t, Law: l, Status: lawful.Auto}
+			for _, f := range fail {
+				if f == l {
+					r.Status, r.Detail = lawful.Failed, why
+				}
+			}
+			rs = append(rs, r)
+		}
+		return rs
 	}
-	if want := "\n1 of 2 laws are not proved:\nt.go:9:5: T assoc (law at laws.go:6:1): does not hold: counterexample a = 1\n"; stderr.String() != want {
-		t.Errorf("stderr %q, want %q", stderr.String(), want)
-	}
-
-	stdout.Reset()
-	stderr.Reset()
-	if code := report(&stdout, &stderr, []lawful.Result{passed}); code != 0 || stderr.String() != "" {
-		t.Errorf("exit code %d and stderr %q, want 0 and nothing", code, stderr.String())
+	for _, tt := range []struct {
+		name           string
+		results        []lawful.Result
+		color          bool
+		stdout, stderr string
+	}{
+		{"all proved", results(target("T", 9, group, monoid)), true, "T satisfies Group, Monoid\n", ""},
+		{"own law fails", results(target("T", 9, group, monoid), inv), false, "T satisfies Monoid\n",
+			"t.go:9:5: T: Group.inv is not proved\n\tlaw at laws.go:6:1: " + why + "\n"},
+		{"embedded law fails", results(target("T", 9, group, monoid), assoc), true, "",
+			"\x1b[31mt.go:9:5: T: Monoid.assoc is not proved\x1b[0m\n\tlaw at laws.go:3:1: " + why + "\n"},
+		{"two proofs for a type", append(results(target("T", 9, monoid)), results(target("T", 12, group, monoid))...), false, "T satisfies Monoid, Group\n", ""},
+		{"functions", results(fn, idem), false, "add satisfies Comm\n",
+			"f.go:1:1: add: Idem is not proved\n\tlaw at laws.go:12:1: " + why + "\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			code := report(&stdout, &stderr, tt.results, tt.color)
+			if want := min(len(tt.stderr), 1); code != want {
+				t.Errorf("exit code %d, want %d", code, want)
+			}
+			if stdout.String() != tt.stdout {
+				t.Errorf("stdout %q, want %q", stdout.String(), tt.stdout)
+			}
+			if stderr.String() != tt.stderr {
+				t.Errorf("stderr %q, want %q", stderr.String(), tt.stderr)
+			}
+		})
 	}
 }

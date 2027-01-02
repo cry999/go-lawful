@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	lawful "github.com/cry999/go-lawful"
@@ -59,7 +60,7 @@ func check(ctx context.Context, patterns []string) int {
 	if err != nil {
 		return fail(err)
 	}
-	return report(os.Stdout, os.Stderr, results)
+	return report(os.Stdout, os.Stderr, results, useColor(os.Stderr))
 }
 
 func gen(patterns []string) int {
@@ -92,30 +93,83 @@ func load(patterns []string) ([]*lawful.Target, error) {
 	return targets, err
 }
 
-// report prints one line per law to stdout. If any law failed, it then prints
-// where and why to stderr, and returns 1.
-func report(stdout, stderr io.Writer, results []lawful.Result) int {
+// report prints what each type or function satisfies to stdout. If any law is
+// not proved, it then prints which and why to stderr, and returns 1.
+func report(stdout, stderr io.Writer, results []lawful.Result, color bool) int {
+	type subject struct{ dir, name string }
+	var subjects []subject
+	satisfied := map[subject][]string{}
 	var failed []lawful.Result
-	for _, r := range results {
-		switch r.Status {
-		case lawful.Auto:
-			fmt.Fprintf(stdout, "ok    %s %s (automatic)\n", r.Target.Impl, r.Law.Name)
-		case lawful.Manual:
-			fmt.Fprintf(stdout, "ok    %s %s (handwritten)\n", r.Target.Impl, r.Law.Name)
-		default:
-			failed = append(failed, r)
-			fmt.Fprintf(stdout, "FAIL  %s %s\n", r.Target.Impl, r.Law.Name)
+	for len(results) > 0 {
+		t := results[0].Target
+		proved := map[*lawful.Law]bool{}
+		n := 0
+		for ; n < len(results) && results[n].Target == t; n++ {
+			if r := results[n]; r.Status == lawful.Failed {
+				failed = append(failed, r)
+			} else {
+				proved[r.Law] = true
+			}
+		}
+		// Several proofs may be about one type.
+		s := subject{filepath.Dir(t.Pos.Filename), t.Impl}
+		if !slices.Contains(subjects, s) {
+			subjects = append(subjects, s)
+		}
+		for _, name := range satisfies(t, proved) {
+			if !slices.Contains(satisfied[s], name) {
+				satisfied[s] = append(satisfied[s], name)
+			}
+		}
+		results = results[n:]
+	}
+	for _, s := range subjects {
+		if names := satisfied[s]; len(names) > 0 {
+			fmt.Fprintf(stdout, "%s satisfies %s\n", s.name, strings.Join(names, ", "))
 		}
 	}
-	if len(failed) == 0 {
-		return 0
-	}
-	fmt.Fprintf(stderr, "\n%d of %d laws are not proved:\n", len(failed), len(results))
 	for _, r := range failed {
-		fmt.Fprintf(stderr, "%s: %s %s (law at %s): %s\n",
-			short(r.Target.Pos), r.Target.Impl, r.Law.Name, short(r.Law.Pos), r.Detail)
+		law := r.Law.Name
+		if r.Law.Structure != "" {
+			law = r.Law.Structure + "." + law
+		}
+		line := fmt.Sprintf("%s: %s: %s is not proved", short(r.Target.Pos), r.Target.Impl, law)
+		if color {
+			line = "\x1b[31m" + line + "\x1b[0m"
+		}
+		fmt.Fprintf(stderr, "%s\n\tlaw at %s: %s\n", line, short(r.Law.Pos), r.Detail)
 	}
-	return 1
+	if len(failed) > 0 {
+		return 1
+	}
+	return 0
+}
+
+// satisfies names the structures whose laws are all proved, or for functions
+// the proved laws themselves.
+func satisfies(t *lawful.Target, proved map[*lawful.Law]bool) []string {
+	var names []string
+	for _, s := range t.Structures {
+		if !slices.ContainsFunc(s.Laws, func(l *lawful.Law) bool { return !proved[l] }) {
+			names = append(names, s.Name)
+		}
+	}
+	for _, l := range t.Laws {
+		if l.Structure == "" && proved[l] {
+			names = append(names, l.Name)
+		}
+	}
+	return names
+}
+
+// useColor reports whether f is a terminal whose user has not opted out of
+// color. See https://no-color.org.
+func useColor(f *os.File) bool {
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
 }
 
 // short makes a file name relative if it is under the working directory.

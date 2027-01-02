@@ -23,6 +23,12 @@ type claim struct {
 // lawful returns the interfaces with laws that t consists of: t itself and
 // those it embeds, at any depth. It is empty if t is not an interface.
 func (l *loader) lawful(t types.Type) []*types.Named {
+	return slices.DeleteFunc(interfaces(t), func(n *types.Named) bool { return len(l.laws[n.Origin().Obj()]) == 0 })
+}
+
+// interfaces returns t, if it is a named interface, and the named interfaces
+// that it embeds, at any depth.
+func interfaces(t types.Type) []*types.Named {
 	var found []*types.Named
 	var visit func(types.Type)
 	visit = func(t types.Type) {
@@ -32,10 +38,10 @@ func (l *loader) lawful(t types.Type) []*types.Named {
 			if slices.ContainsFunc(found, func(f *types.Named) bool { return types.Identical(f, n) }) {
 				return
 			}
-			if len(l.laws[n.Origin().Obj()]) > 0 {
+			t = n.Underlying()
+			if types.IsInterface(t) {
 				found = append(found, n)
 			}
-			t = n.Underlying()
 		}
 		// A type parameter is not an interface here, although its underlying
 		// type is one.
